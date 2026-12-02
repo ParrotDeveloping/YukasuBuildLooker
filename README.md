@@ -40,7 +40,10 @@ Minecraft şematik dosyalarını 3D olarak gösteren hızlı, tek dosyalık Wind
 MinGW-w64 g++ ile: `build.bat`
 
 ## Notlar
-- **Dokular:** Program açılırken `%APPDATA%\.minecraft\versions` içindeki en yeni Minecraft sürümünü bulur. Dokuları ve blok modellerini o `.jar` dosyasından okur, yani bloklar oyundaki gibi çizilir. Dokular programın içinde gelmez (telifli). Minecraft bulunamazsa ya da başka bir launcher kullanıyorsan **Ctrl+J** ile `.jar` seçebilirsin; seçim `%APPDATA%\YukasuBuildLooker\jar.txt` dosyasına kaydedilir.
+- **Dokular:** Bloklar oyundaki doku ve modelleriyle çizilir. Dokular telifli olduğu için programın içinde gelmez, şu sırayla bulunur:
+  1. Bilgisayarda Minecraft kuruluysa `%APPDATA%\.minecraft\versions` içindeki en yeni sürüm kullanılır.
+  2. Kurulu değilse program ilk açılışta, dokuları **Mojang'ın resmi sunucusundan** indirmeyi teklif eder (tek tık, ~40 MB, sadece bir kez). Dosya SHA1 ile doğrulanır ve `%APPDATA%\YukasuBuildLooker` klasörüne kaydedilir. "Hayır" dersen sonradan **T** tuşuyla indirebilirsin.
+  3. Başka bir launcher kullanıyorsan **Ctrl+J** ile `.jar` seçebilirsin.
 - Sandık, yatak, tabela, kafa, bayrak gibi oyunda "entity" olarak çizilen bloklar basit kutu olarak gösterilir.
 - Jar yoksa veya **T** ile kapatılırsa bloklar renkli basit şekillerle çizilir.
 - `samples/` klasöründe her formattan test dosyası var.

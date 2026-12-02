@@ -26,6 +26,9 @@
 #include "blocks.hpp"
 #include "model.hpp"
 #include "resources.hpp"
+#include "download.hpp"
+
+#define WM_DOWNLOAD_DONE (WM_APP + 1)
 
 // ---------------------------------------------------------------- GL uzantıları
 #ifndef GL_ARRAY_BUFFER
@@ -113,6 +116,8 @@ static Resources g_res;
 static bool g_textures = true;
 static GLuint g_atlasTex = 0;
 static float g_maxAniso = 0;
+static DownloadState g_dl;
+static bool g_exitAfterDownload = false;
 static std::vector<Material> g_materials;
 static Mesh g_meshOpaque, g_meshTrans;
 static int g_sliceMax = 0, g_sliceMin = 0;  // görünür katman aralığı
@@ -430,7 +435,13 @@ static void drawOverlay() {
         else if (g_sliceMax < g_model.sy - 1) layer = L"Katman: 0 - " + std::to_wstring(g_sliceMax) + L" / " + std::to_wstring(g_model.sy - 1);
         else layer = L"Katman: tümü";
         info.push_back({layer, g_sliceMax < g_model.sy - 1 || g_singleLayer ? 0x7FD8FF : 0xE8E8E8});
-        if (!g_res.isOpen()) info.push_back({L"Doku: Minecraft bulunamadı (Ctrl+J ile .jar seç)", 0xFF9A7A});
+        if (g_dl.phase == DownloadState::RUNNING) {
+            double got = g_dl.got / 1048576.0, tot = g_dl.total / 1048576.0;
+            wchar_t b[128];
+            if (tot > 0) swprintf(b, 128, L"Doku: indiriliyor %.1f / %.1f MB", got, tot);
+            else swprintf(b, 128, L"Doku: indirme başlıyor...");
+            info.push_back({b, 0x7FD8FF});
+        } else if (!g_res.isOpen()) info.push_back({L"Doku: yok (T ile indir)", 0xFF9A7A});
         else if (!g_textures) info.push_back({L"Doku: kapalı (T)", 0x9AA4B4});
         else info.push_back({L"Doku: Minecraft " + widen(g_res.versionName()), 0x9FE29F});
         uint64_t faces = ((uint64_t)g_meshOpaque.count + g_meshTrans.count) / 4;
@@ -702,9 +713,37 @@ static void writeConfigJar(const std::wstring& jar) {
 
 static void initTextures() {
     std::wstring jar = readConfigJar();
-    if (jar.empty() || !g_res.open(jar)) {
-        jar = findMinecraftJar();
-        if (!jar.empty()) g_res.open(jar);
+    if (!jar.empty() && g_res.open(jar)) return;
+    jar = findMinecraftJar();
+    if (!jar.empty() && g_res.open(jar)) return;
+    jar = findDownloadedJar();
+    if (!jar.empty()) g_res.open(jar);
+}
+
+static std::wstring noDownloadFlag() {
+    std::wstring d = appDataDir();
+    return d.empty() ? L"" : d + L"\\no_download.txt";
+}
+
+static void beginDownload() {
+    startTextureDownload(g_hwnd, WM_DOWNLOAD_DONE, &g_dl);
+    SetTimer(g_hwnd, 2, 150, nullptr);
+    g_dirty = true;
+}
+
+// Dokular yoksa Mojang'dan indirmeyi teklif eder
+static void offerDownload(bool force) {
+    if (g_res.isOpen() || g_dl.phase == DownloadState::RUNNING) return;
+    std::wstring flag = noDownloadFlag();
+    if (!force && !flag.empty() && GetFileAttributesW(flag.c_str()) != INVALID_FILE_ATTRIBUTES) return;
+    int r = MessageBoxW(g_hwnd,
+        L"Blokları oyundaki gibi dokulu görmek için Minecraft'ın doku dosyaları gerekiyor.\n\n"
+        L"Bilgisayarında Minecraft bulunamadı. Dokular Mojang'ın resmi sunucusundan şimdi indirilsin mi? (yaklaşık 40 MB, sadece bir kez)\n\n"
+        L"Hayır dersen bloklar renkli gösterilir; sonra T tuşuyla indirebilirsin.",
+        L"YukasuBuildLooker - Dokular", MB_YESNO | MB_ICONQUESTION);
+    if (r == IDYES) beginDownload();
+    else if (!flag.empty()) {
+        if (FILE* f = _wfopen(flag.c_str(), L"wb")) fclose(f);
     }
 }
 
@@ -834,9 +873,38 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_ERASEBKGND: return 1;
     case WM_TIMER:
-        KillTimer(hwnd, wp);
+        if (wp != 2 || g_dl.phase != DownloadState::RUNNING) KillTimer(hwnd, wp);
         g_dirty = true;
         return 0;
+    case WM_DOWNLOAD_DONE: {
+        KillTimer(hwnd, 2);
+        if (g_exitAfterDownload) {
+            if (g_dl.phase != DownloadState::DONE) {
+                std::wstring p = appDataDir() + L"\\download_error.txt";
+                if (FILE* f = _wfopen(p.c_str(), L"wb")) { fputs(g_dl.error.c_str(), f); fclose(f); }
+            }
+            PostQuitMessage(g_dl.phase == DownloadState::DONE ? 0 : 2);
+            return 0;
+        }
+        if (g_dl.phase == DownloadState::DONE) {
+            std::wstring path;
+            { std::lock_guard<std::mutex> lk(g_dl.mtx); path = g_dl.resultPath; }
+            if (g_res.open(path)) {
+                g_textures = true;
+                refreshModels();
+                toast(L"Dokular yüklendi: Minecraft " + widen(g_res.versionName()));
+            } else {
+                MessageBoxW(hwnd, L"İndirilen dosya açılamadı.", L"YukasuBuildLooker", MB_OK | MB_ICONWARNING);
+            }
+        } else {
+            std::string e;
+            { std::lock_guard<std::mutex> lk(g_dl.mtx); e = g_dl.error; }
+            MessageBoxW(hwnd, (L"Dokular indirilemedi:\n" + widen(e) + L"\n\nT tuşuyla tekrar deneyebilirsin.").c_str(),
+                        L"YukasuBuildLooker", MB_OK | MB_ICONWARNING);
+        }
+        g_dirty = true;
+        return 0;
+    }
     case WM_DROPFILES: {
         HDROP drop = (HDROP)wp;
         wchar_t buf[MAX_PATH * 4];
@@ -902,7 +970,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 'O': if (ctrl) openDialog(); break;
         case 'J': if (ctrl) chooseJar(); break;
         case 'T':
-            if (!g_res.isOpen()) { toast(L"Doku yok: Ctrl+J ile Minecraft .jar dosyasını seç"); break; }
+            if (!g_res.isOpen()) {
+                if (g_dl.phase == DownloadState::RUNNING) toast(L"Dokular indiriliyor, biraz bekle...");
+                else offerDownload(true);
+                break;
+            }
             g_textures = !g_textures;
             refreshModels();
             toast(g_textures ? L"Dokular açık" : L"Dokular kapalı (renkli mod)");
@@ -1052,12 +1124,16 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::wstring shotPath;
     int layerReq = -1;
+    bool autoDownload = false;
     if (argv) {
         for (int i = 1; i < argc; i++) {
             std::wstring a = argv[i];
             if (a == L"--shot" && i + 1 < argc) shotPath = argv[++i];
             else if (a == L"--materials") g_showMaterials = true;
             else if (a == L"--notex") { g_textures = false; if (g_hasModel) refreshModels(); }
+            else if (a == L"--jar" && i + 1 < argc) { if (g_res.open(argv[++i]) && g_hasModel) refreshModels(); }
+            else if (a == L"--download") { autoDownload = true; }
+            else if (a == L"--exit-after-download") { g_exitAfterDownload = true; }
             else if (a == L"--cam" && i + 3 < argc) {
                 g_yaw = (float)_wtof(argv[++i]) * 3.14159265f / 180.f;
                 g_pitch = (float)_wtof(argv[++i]) * 3.14159265f / 180.f;
@@ -1087,6 +1163,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
         }
         return 0;
     }
+    if (autoDownload) beginDownload();
+    else offerDownload(false);
 
     LARGE_INTEGER freq, last, now;
     QueryPerformanceFrequency(&freq);

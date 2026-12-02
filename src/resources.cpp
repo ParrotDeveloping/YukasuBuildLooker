@@ -536,6 +536,7 @@ std::string Resources::versionName() const {
     std::wstring f = sl == std::wstring::npos ? jarPath_ : jarPath_.substr(sl + 1);
     size_t dot = f.find_last_of(L'.');
     if (dot != std::wstring::npos) f = f.substr(0, dot);
+    if (f.rfind(L"minecraft-", 0) == 0) f = f.substr(10);
     return std::string(f.begin(), f.end());
 }
 
