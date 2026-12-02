@@ -1,0 +1,7 @@
+# Derleme çıktıları (exe GitHub Releases'ta)
+*.exe
+*.res
+*.o
+*.bmp
+shots/
+.claude/
