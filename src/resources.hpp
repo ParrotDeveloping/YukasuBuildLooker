@@ -43,7 +43,10 @@ public:
     // textured=false ise sadece renkli basit şekiller
     BlockModel build(const std::string& state, const BlockInfo& fb, bool textured);
 
-    static const int ATLAS = 1024, TILE = 16, LEVELS = 5;
+    // Her doku 32x32 hücrenin ortasında (16x16) durur; çevresindeki 8 px kenar
+    // pikselleriyle doldurulur, böylece mipmap/anizotropik örneklemede komşu
+    // dokular sızmaz (blok kenarlarındaki beyaz çizgileri önler).
+    static const int ATLAS = 2048, TILE = 16, PAD = 8, CELL = 32, LEVELS = 4;
     bool atlasDirty() const { return atlasDirty_; }
     void clearDirty() { atlasDirty_ = false; }
     const std::vector<uint8_t>& atlasLevel(int l) const { return atlas_[l]; }

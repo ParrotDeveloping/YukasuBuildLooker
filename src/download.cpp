@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "json.hpp"
+#include "version.hpp"
 
 namespace {
 
@@ -27,10 +28,12 @@ bool allowedHost(const std::wstring& host) {
         size_t n = wcslen(suf);
         return host.size() >= n && _wcsicmp(host.c_str() + host.size() - n, suf) == 0;
     };
-    return ends(L".mojang.com") || ends(L".minecraft.net");
+    return ends(L".mojang.com") || ends(L".minecraft.net") || _wcsicmp(host.c_str(), L"api.github.com") == 0 ||
+           _wcsicmp(host.c_str(), L"github.com") == 0 || ends(L".githubusercontent.com");
 }
 
-bool httpGet(const std::wstring& url, std::vector<uint8_t>& out, std::string& err, DownloadState* st) {
+bool httpGetImpl(const std::wstring& url, std::vector<uint8_t>& out, std::string& err, std::atomic<uint64_t>* got,
+                 std::atomic<uint64_t>* total) {
     out.clear();
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
@@ -41,9 +44,9 @@ bool httpGet(const std::wstring& url, std::vector<uint8_t>& out, std::string& er
         err = "Geçersiz indirme adresi";
         return false;
     }
-    HINTERNET ses = WinHttpOpen(L"YukasuBuildLooker/1.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+    HINTERNET ses = WinHttpOpen(L"YukasuBuildLooker/" APP_VERSION_W, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                                 WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!ses) ses = WinHttpOpen(L"YukasuBuildLooker/1.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+    if (!ses) ses = WinHttpOpen(L"YukasuBuildLooker/" APP_VERSION_W, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                                 WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) { err = "İnternet bağlantısı başlatılamadı"; return false; }
     bool ok = false;
@@ -59,8 +62,8 @@ bool httpGet(const std::wstring& url, std::vector<uint8_t>& out, std::string& er
             DWORD len = 0;
             sz = sizeof(len);
             if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
-                                    &len, &sz, WINHTTP_NO_HEADER_INDEX) && st) {
-                st->total = len;
+                                    &len, &sz, WINHTTP_NO_HEADER_INDEX)) {
+                if (total) *total = len;
                 out.reserve(len);
             }
             ok = true;
@@ -70,7 +73,7 @@ bool httpGet(const std::wstring& url, std::vector<uint8_t>& out, std::string& er
                 if (!WinHttpReadData(req, buf.data(), (DWORD)buf.size(), &n)) { ok = false; err = "İndirme yarıda kesildi"; break; }
                 if (!n) break;
                 out.insert(out.end(), buf.begin(), buf.begin() + n);
-                if (st) st->got = out.size();
+                if (got) *got = out.size();
             }
         } else {
             err = "Sunucu hata döndürdü (HTTP " + std::to_string(status) + ")";
@@ -84,23 +87,28 @@ bool httpGet(const std::wstring& url, std::vector<uint8_t>& out, std::string& er
     return ok;
 }
 
-std::string sha1Hex(const std::vector<uint8_t>& d) {
+std::string hashHex(const std::vector<uint8_t>& d, LPCWSTR algName, ULONG len) {
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_HASH_HANDLE h = nullptr;
-    unsigned char out[20] = {0};
+    unsigned char out[64] = {0};
     std::string hex;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA1_ALGORITHM, nullptr, 0) == 0) {
+    if (BCryptOpenAlgorithmProvider(&alg, algName, nullptr, 0) == 0) {
         if (BCryptCreateHash(alg, &h, nullptr, 0, nullptr, 0, 0) == 0) {
             BCryptHashData(h, (PUCHAR)d.data(), (ULONG)d.size(), 0);
-            BCryptFinishHash(h, out, 20, 0);
+            BCryptFinishHash(h, out, len, 0);
             BCryptDestroyHash(h);
             static const char* X = "0123456789abcdef";
-            for (unsigned char c : out) { hex += X[c >> 4]; hex += X[c & 15]; }
+            for (ULONG i = 0; i < len; i++) { hex += X[out[i] >> 4]; hex += X[out[i] & 15]; }
         }
         BCryptCloseAlgorithmProvider(alg, 0);
     }
     return hex;
 }
+
+bool httpGet(const std::wstring& url, std::vector<uint8_t>& out, std::string& err, DownloadState* st) {
+    return httpGetImpl(url, out, err, st ? &st->got : nullptr, st ? &st->total : nullptr);
+}
+std::string sha1Hex(const std::vector<uint8_t>& d) { return hashHex(d, BCRYPT_SHA1_ALGORITHM, 20); }
 
 bool safeVersionId(const std::string& v) {
     if (v.empty() || v.size() > 64) return false;
@@ -161,6 +169,13 @@ void worker(HWND wnd, UINT msg, DownloadState* st) {
 }
 
 } // namespace
+
+bool httpsGet(const std::wstring& url, std::vector<uint8_t>& out, std::string& err, std::atomic<uint64_t>* got,
+              std::atomic<uint64_t>* total) {
+    return httpGetImpl(url, out, err, got, total);
+}
+
+std::string sha256Hex(const std::vector<uint8_t>& d) { return hashHex(d, BCRYPT_SHA256_ALGORITHM, 32); }
 
 std::wstring appDataDir() {
     wchar_t appdata[MAX_PATH];

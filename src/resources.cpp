@@ -261,12 +261,12 @@ struct Resources::Impl {
         TexInfo ti;
         std::vector<uint8_t> bytes, rgba;
         int w = 0, h = 0;
-        const int perRow = ATLAS / TILE;
+        const int perRow = ATLAS / CELL;
         if (nextTile < perRow * perRow && zip.read("assets/minecraft/textures/" + path + ".png", bytes) &&
             decodePNG(bytes, w, h, rgba)) {
             int fw = w, fh = std::min(w, h);  // animasyonlu dokularda ilk kare
             ti.tile = nextTile++;
-            int tx = (ti.tile % perRow) * TILE, ty = (ti.tile / perRow) * TILE;
+            int tx = (ti.tile % perRow) * CELL + PAD, ty = (ti.tile / perRow) * CELL + PAD;
             std::vector<uint8_t>& L0 = self->atlas_[0];
             uint64_t sr = 0, sg = 0, sb = 0, sa = 0;
             int semi = 0, clear = 0;
@@ -292,6 +292,14 @@ struct Resources::Impl {
             ti.transparent = clear > 0;
             ti.translucent = semi > TILE * TILE / 8;
             if (sa) ti.avg = (uint32_t)((sr / sa) << 16 | (sg / sa) << 8 | (sb / sa));
+            // Kenar payı: en yakın kenar pikselini kopyala
+            int cx = tx - PAD, cy = ty - PAD;
+            for (int y = 0; y < CELL; y++)
+                for (int x = 0; x < CELL; x++) {
+                    int sx = std::min(TILE - 1, std::max(0, x - PAD)), sy = std::min(TILE - 1, std::max(0, y - PAD));
+                    if (sx == x - PAD && sy == y - PAD) continue;
+                    memcpy(&L0[((size_t)(cy + y) * ATLAS + cx + x) * 4], &L0[((size_t)(ty + sy) * ATLAS + tx + sx) * 4], 4);
+                }
             buildMips(ti.tile);
             self->atlasDirty_ = true;
         }
@@ -300,9 +308,10 @@ struct Resources::Impl {
     }
 
     void buildMips(int tile) {
-        const int perRow = ATLAS / TILE;
+        // Hücrenin tamamı (kenar payı dahil) küçültülür
+        const int perRow = ATLAS / CELL;
         for (int l = 1; l < LEVELS; l++) {
-            int ts = TILE >> l, ps = TILE >> (l - 1);
+            int ts = CELL >> l, ps = CELL >> (l - 1);
             int S = ATLAS >> l, PS = ATLAS >> (l - 1);
             int tx = (tile % perRow) * ts, ty = (tile / perRow) * ts;
             int px = (tile % perRow) * ps, py = (tile / perRow) * ps;
@@ -503,7 +512,7 @@ Resources::Resources() : impl_(new Impl) {
     for (int l = 0; l < LEVELS; l++) atlas_[l].assign((size_t)(ATLAS >> l) * (ATLAS >> l) * 4, 0);
     // 0 numaralı karo beyaz (renkli mod için)
     for (int l = 0; l < LEVELS; l++) {
-        int ts = TILE >> l, S = ATLAS >> l;
+        int ts = CELL >> l, S = ATLAS >> l;
         for (int y = 0; y < ts; y++)
             for (int x = 0; x < ts; x++) memset(&atlas_[l][((size_t)y * S + x) * 4], 255, 4);
     }
@@ -519,7 +528,7 @@ bool Resources::open(const std::wstring& path) {
     impl_->texCache.clear();
     impl_->nextTile = 1;
     for (int l = 0; l < LEVELS; l++) {
-        int ts = TILE >> l, S = ATLAS >> l;
+        int ts = CELL >> l, S = ATLAS >> l;
         std::fill(atlas_[l].begin(), atlas_[l].end(), 0);
         for (int y = 0; y < ts; y++)
             for (int x = 0; x < ts; x++) memset(&atlas_[l][((size_t)y * S + x) * 4], 255, 4);
@@ -546,13 +555,13 @@ BlockModel Resources::build(const std::string& state, const BlockInfo& fb, bool 
     Props props;
     parseState(state, name, props);
     const float INV = 1.f / 16.f;
-    const float tileUV = (float)TILE / ATLAS;
-    const int perRow = ATLAS / TILE;
+    const float px = 1.f / ATLAS;
+    const int perRow = ATLAS / CELL;
     auto uvOf = [&](int tile, float u, float v, float out[2]) {
         u = std::min(15.99f, std::max(0.01f, u));
         v = std::min(15.99f, std::max(0.01f, v));
-        out[0] = (tile % perRow) * tileUV + u * INV * tileUV;
-        out[1] = (tile / perRow) * tileUV + v * INV * tileUV;
+        out[0] = ((tile % perRow) * CELL + PAD + u * INV * TILE) * px;
+        out[1] = ((tile / perRow) * CELL + PAD + v * INV * TILE) * px;
     };
 
     if (fb.kind == SH_INVISIBLE) return bm;
