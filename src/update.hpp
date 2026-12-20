@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 
 struct UpdateState {
     enum Phase { IDLE, CHECKING, UPTODATE, AVAILABLE, DOWNLOADING, READY, FAILED };
@@ -32,7 +33,7 @@ void startUpdateDownload(HWND notifyWnd, UINT notifyMsg, UpdateState* st);
 
 // İndirilen exe'yi çalışan exe'nin yerine koyar ve yeni sürümü başlatır.
 // Başarılıysa true döner; çağıran program hemen kapanmalıdır.
-bool applyUpdateAndRestart(UpdateState* st, const std::wstring& reopenFile, std::wstring& err);
+bool applyUpdateAndRestart(UpdateState* st, const std::vector<std::wstring>& reopenFiles, std::wstring& err);
 
 // Önceki güncellemeden kalan .old dosyasını siler.
 void cleanupOldExe();

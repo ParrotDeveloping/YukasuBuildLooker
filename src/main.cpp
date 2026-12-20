@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <commdlg.h>
 #include <GL/gl.h>
 #include <GL/glu.h>
@@ -19,155 +20,133 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-#include "blocks.hpp"
-#include "model.hpp"
-#include "resources.hpp"
 #include "download.hpp"
+#include "gfx.hpp"
+#include "scene.hpp"
 #include "update.hpp"
 #include "version.hpp"
 
 #define WM_DOWNLOAD_DONE (WM_APP + 1)
 #define WM_UPDATE_EVENT (WM_APP + 2)
-
-// ---------------------------------------------------------------- GL uzantıları
-#ifndef GL_ARRAY_BUFFER
-#define GL_ARRAY_BUFFER 0x8892
-#define GL_STATIC_DRAW 0x88E4
-#endif
-#define GL_MULTISAMPLE_ARB 0x809D
+#define WM_LOADER (WM_APP + 3)
+#define WM_MESH (WM_APP + 4)
 #define GL_BGR_EXT_ 0x80E0
-typedef ptrdiff_t GLsizeiptr_;
-typedef void(APIENTRY* PFNGLGENBUFFERS)(GLsizei, GLuint*);
-typedef void(APIENTRY* PFNGLBINDBUFFER)(GLenum, GLuint);
-typedef void(APIENTRY* PFNGLBUFFERDATA)(GLenum, GLsizeiptr_, const void*, GLenum);
-typedef void(APIENTRY* PFNGLDELETEBUFFERS)(GLsizei, const GLuint*);
-typedef BOOL(WINAPI* PFNWGLCHOOSEPIXELFORMATARB)(HDC, const int*, const FLOAT*, UINT, int*, UINT*);
-typedef BOOL(WINAPI* PFNWGLSWAPINTERVALEXT)(int);
-
-static PFNGLGENBUFFERS pglGenBuffers;
-static PFNGLBINDBUFFER pglBindBuffer;
-static PFNGLBUFFERDATA pglBufferData;
-static PFNGLDELETEBUFFERS pglDeleteBuffers;
+static const ULONG_PTR COPYDATA_OPEN = 0x59424C31;  // "YBL1": başka örnekten gelen dosya listesi
+static const wchar_t* WND_CLASS = L"YukasuBuildLooker";
 
 // ---------------------------------------------------------------- Durum
-struct Vtx { float x, y, z, u, v; uint32_t rgba; };
-
-struct Mesh {
-    std::vector<Vtx> cpu;  // VBO yoksa
-    GLuint vbo = 0;
-    GLsizei count = 0;
-    void upload(std::vector<Vtx>& v) {
-        release();
-        count = (GLsizei)v.size();
-        if (pglGenBuffers && count) {
-            pglGenBuffers(1, &vbo);
-            pglBindBuffer(GL_ARRAY_BUFFER, vbo);
-            pglBufferData(GL_ARRAY_BUFFER, (GLsizeiptr_)(v.size() * sizeof(Vtx)), v.data(), GL_STATIC_DRAW);
-            pglBindBuffer(GL_ARRAY_BUFFER, 0);
-            std::vector<Vtx>().swap(v);
-        } else {
-            cpu.swap(v);
-        }
-    }
-    void release() {
-        if (vbo && pglDeleteBuffers) pglDeleteBuffers(1, &vbo);
-        vbo = 0;
-        count = 0;
-        std::vector<Vtx>().swap(cpu);
-    }
-    void draw() const {
-        if (!count) return;
-        if (vbo) {
-            pglBindBuffer(GL_ARRAY_BUFFER, vbo);
-            glVertexPointer(3, GL_FLOAT, sizeof(Vtx), (void*)0);
-            glTexCoordPointer(2, GL_FLOAT, sizeof(Vtx), (void*)12);
-            glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Vtx), (void*)20);
-        } else {
-            glVertexPointer(3, GL_FLOAT, sizeof(Vtx), &cpu[0].x);
-            glTexCoordPointer(2, GL_FLOAT, sizeof(Vtx), &cpu[0].u);
-            glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Vtx), &cpu[0].rgba);
-        }
-        glDrawArrays(GL_QUADS, 0, count);
-        if (vbo) pglBindBuffer(GL_ARRAY_BUFFER, 0);
-    }
+struct Camera {
+    float yaw = 0.7854f, pitch = 0.55f, dist = 30.f;
+    float tx = 0, ty = 0, tz = 0;   // yörünge merkezi
+    float ex = 0, ey = 0, ez = 0;   // FPS göz konumu
 };
 
-struct Material { std::string name; uint64_t count; uint32_t color; };
+struct Chunk {
+    Mesh opaque, trans;
+    uint32_t epoch = 0, queuedEpoch = 0;   // 0 = yok
+    SliceKey key, queuedKey;
+};
+
+struct Doc {
+    enum State { WAITING, READY, FAILED };
+    int id = 0;
+    State state = WAITING;
+    std::wstring path, title;
+    std::string error;
+    FILETIME mtime{};
+    std::shared_ptr<const DocData> data;
+    std::shared_ptr<const ModelSet> set;
+    uint32_t setTag = ~0u, epoch = 0;
+    bool building = false;                 // palet yeniden üretiliyor
+    std::vector<Chunk> chunks;
+    int usedChunks = 0, pending = 0;       // görünür parça / henüz hazır olmayan
+    std::vector<Material> materials;
+    Camera cam;
+    int sliceMin = 0, sliceMax = 0;
+    bool single = false, thumbDone = false, everComplete = false;
+    int matScroll = 0;
+    double loadMs = 0;
+    std::chrono::steady_clock::time_point openedAt;
+    double firstMs = 0, totalMs = 0;       // ilk parça / tamamı görünene kadar
+};
 
 static HWND g_hwnd;
 static HDC g_hdc;
-static HGLRC g_rc;
-static HFONT g_fonts[3];               // 0 normal, 1 kalın, 2 başlık
-static GLuint g_fontBases[3] = {0, 0, 0};
-static int g_fontAscents[3] = {14, 14, 30}, g_fontHeights[3] = {16, 16, 36};
-static int g_lineH = 20;
 static int g_w = 1280, g_h = 800;
-
-static Model g_model;
-static bool g_hasModel = false;
-static std::wstring g_path, g_fileName;
-static std::vector<BlockInfo> g_info;
-static std::vector<BlockModel> g_models;
-static std::vector<uint8_t> g_opaque;      // tam opak küp (AO için)
-static std::vector<uint8_t> g_solidFaces;  // yön bit maskesi
-static std::vector<uint8_t> g_fullFaces;
-static std::vector<int> g_cullGroup;
-static Resources g_res;
-static bool g_textures = true;
+static std::vector<std::unique_ptr<Doc>> g_docs;
+static int g_active = -1;                  // -1 = Home sekmesi
+static int g_lastDocId = 0, g_nextId = 1;
+static Loader g_loader;
+static MeshPool g_pool;
+static std::deque<MeshResult> g_ready;     // ekran kartına yüklenmeyi bekleyen parçalar
 static GLuint g_atlasTex = 0;
-static float g_maxAniso = 0;
+static bool g_resOpen = false, g_resTried = false;
+static double g_jarMs = 0;
+static std::wstring g_resVersionName;
 static DownloadState g_dl;
-static bool g_exitAfterDownload = false;
-static std::vector<Material> g_materials;
-static Mesh g_meshOpaque, g_meshTrans;
-static int g_sliceMax = 0, g_sliceMin = 0;  // görünür katman aralığı
-static bool g_singleLayer = false;
-
-// Kamera
-static float g_yaw = 0.7854f, g_pitch = 0.55f, g_dist = 30.f;
-static float g_tx = 0, g_ty = 0, g_tz = 0;
+static bool g_exitAfterDownload = false, g_hideTexNotice = false;
 static const float FOV = 50.f;
 
-static bool g_showGrid = true, g_showHelp = true, g_showMaterials = false, g_darkBg = true;
-static int g_matScroll = 0;
+// Ayarlar
+struct Quality { int msaa, aniso, ao, scale; };
+static const Quality PRESETS[4] = {{0, 1, 0, 75}, {2, 4, 1, 100}, {4, 8, 1, 100}, {4, 16, 1, 150}};
+static const wchar_t* PRESET_NAMES[4] = {L"Düşük", L"Orta", L"Yüksek", L"Ultra"};
+static Quality g_q = PRESETS[2];
+static int g_theme = 0;
+static bool g_showGrid = true, g_showHelp = true, g_autoUpdate = true;
+static float g_mouseSens = 1.0f, g_fpsSpeed = 10.f;
+static bool g_persist = true;              // test modunda diske yazma
+
+static bool g_showMaterials = false, g_fps = false;
 static bool g_dragL = false, g_dragR = false;
 static int g_lastMx = 0, g_lastMy = 0;
-static bool g_dirty = true;
-static std::wstring g_toast;
-static ULONGLONG g_toastUntil = 0;
-static double g_lastMeshMs = 0, g_lastCpuMs = 0;
-static bool g_fullscreen = false;
-static WINDOWPLACEMENT g_prevPlacement = {sizeof(WINDOWPLACEMENT)};
-
-// FPS modu
-static bool g_fps = false;
-static float g_ex = 0, g_ey = 0, g_ez = 0;  // göz konumu
-static float g_mouseSens = 1.0f, g_fpsSpeed = 10.f;
 static long g_rawDx = 0, g_rawDy = 0;
+static bool g_dirty = true, g_sceneDirty = true, g_animating = false;
+static SceneTarget g_target;
+static std::wstring g_toast;
+static bool g_toastBad = false;
+static ULONGLONG g_toastUntil = 0;
+static bool g_fullscreen = false;
+static WINDOWPLACEMENT g_prevPlacement = {sizeof(WINDOWPLACEMENT), 0, 0, {}, {}, {}};
+static double g_drawMs = 0;
+static int g_drawnChunks = 0;
 
-// Menü
-enum MenuPage { PAGE_MAIN, PAGE_SETTINGS };
-static bool g_menu = true;
-static int g_menuPage = PAGE_MAIN;
+// Arayüz
+enum Page { PAGE_HOME, PAGE_SETTINGS, PAGE_KEYS };
+static int g_page = PAGE_HOME;
+static float g_scroll = 0, g_tabScroll = 0;
+static int g_contentH = 0;
+static bool g_tabReveal = false;
 static int g_mouseX = -1, g_mouseY = -1;
-struct UiButton { int x, y, w, h, id; };
-static std::vector<UiButton> g_buttons;
-static std::vector<std::wstring> g_recent;
-enum ButtonId {
-    B_OPEN = 1, B_RESUME, B_SETTINGS, B_UPDATE, B_QUIT, B_BACK, B_RECENT_CLEAR, B_UPD_BANNER,
-    B_SET_TEX, B_SET_BG, B_SET_GRID, B_SET_HELP, B_SET_AUTOUPD, B_SENS_MINUS, B_SENS_PLUS, B_SPEED_MINUS,
-    B_SPEED_PLUS, B_SET_JAR, B_SET_DOWNLOAD, B_RECENT0 = 100
+static float g_dt = 0.016f, g_time = 0;
+struct Hit { int x, y, w, h, id; };
+static std::vector<Hit> g_hits;
+static RECT g_clip{};
+static std::unordered_map<int, float> g_hover;
+struct Recent { std::wstring path; bool exists = true; GLuint thumb = 0; bool loaded = false; };
+static std::vector<Recent> g_recent;
+static const size_t MAX_RECENT = 12;
+static bool g_assoc = false;               // .schem dosyaları bu programla mı açılıyor
+
+enum Id {
+    B_NONE, B_OPEN, B_HOME, B_NEWTAB, B_GEAR, B_NAV0 = 10, B_RECENT_CLEAR = 20, B_UPDATE, B_TEX_DOWNLOAD, B_TEX_DISMISS,
+    B_SET_TEX, B_SET_GRID, B_SET_HELP, B_SET_AUTOUPD, B_SENS_MINUS, B_SENS_PLUS, B_SPEED_MINUS, B_SPEED_PLUS,
+    B_SET_JAR, B_SET_DOWNLOAD, B_SET_AO, B_ASSOC, B_CLOSE_CURRENT, B_RETRY,
+    B_THEME0 = 60, B_PRESET0 = 70, B_MSAA0 = 80, B_ANISO0 = 90, B_SCALE0 = 100,
+    B_RECENT0 = 200, B_RECENTX0 = 300, B_TAB0 = 1000, B_TABX0 = 100000
 };
 
 // Güncelleme
 static UpdateState g_upd;
-static bool g_autoUpdate = true;
-static bool g_updFromDownload = false;
-static bool g_updateNow = false;  // --update-now: yeni sürüm varsa sormadan kur
+static bool g_updFromDownload = false, g_updateNow = false;
+
+static void openPaths(const std::vector<std::wstring>& paths);
+static void activate(int idx);
 
 // ---------------------------------------------------------------- Yardımcılar
 static std::wstring widen(const std::string& s) {
@@ -177,249 +156,436 @@ static std::wstring widen(const std::string& s) {
     MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
     return w;
 }
-
+static std::string narrow(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)n, 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
 static std::wstring fmtNum(uint64_t v) {
     std::wstring s = std::to_wstring(v);
     for (int i = (int)s.size() - 3; i > 0; i -= 3) s.insert((size_t)i, L".");
     return s;
 }
+static std::wstring fileNameOf(const std::wstring& p) {
+    size_t sl = p.find_last_of(L"\\/");
+    return sl == std::wstring::npos ? p : p.substr(sl + 1);
+}
+static std::wstring dirOf(const std::wstring& p) {
+    size_t sl = p.find_last_of(L"\\/");
+    return sl == std::wstring::npos ? L"" : p.substr(0, sl);
+}
+static std::wstring extOf(const std::wstring& p) {
+    std::wstring n = fileNameOf(p);
+    size_t d = n.find_last_of(L'.');
+    std::wstring e = d == std::wstring::npos ? L"" : n.substr(d + 1);
+    for (wchar_t& c : e) c = (wchar_t)towlower(c);
+    return e;
+}
+static std::wstring fullPath(const std::wstring& p) {
+    std::vector<wchar_t> b(32768);
+    DWORD n = GetFullPathNameW(p.c_str(), (DWORD)b.size(), b.data(), nullptr);
+    return n && n < b.size() ? std::wstring(b.data(), n) : p;
+}
+static FILETIME fileTime(const std::wstring& p) {
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &a);
+    return a.ftLastWriteTime;
+}
+static bool fileExists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+static std::wstring dataFile(const wchar_t* name) {
+    std::wstring d = appDataDir();
+    return d.empty() ? L"" : d + L"\\" + name;
+}
+static std::string readAll(const std::wstring& p) {
+    std::string all;
+    FILE* f = p.empty() ? nullptr : _wfopen(p.c_str(), L"rb");
+    if (!f) return all;
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) all.append(buf, n);
+    fclose(f);
+    return all;
+}
+static void writeAll(const std::wstring& p, const std::string& s) {
+    if (!g_persist || p.empty()) return;
+    if (FILE* f = _wfopen(p.c_str(), L"wb")) { fwrite(s.data(), 1, s.size(), f); fclose(f); }
+}
+// Her biçimin kendi rengi var; arayüzün tamamı mavi olmasın
+static uint32_t formatColor(const std::wstring& path) {
+    std::wstring e = extOf(path);
+    if (e == L"schem") return 0x35A566;
+    if (e == L"litematic") return 0x9266D9;
+    if (e == L"bp") return 0xDD8034;
+    if (e == L"schematic") return 0xB8921F;
+    if (e == L"nbt") return 0x239C9C;
+    return 0x7A8290;
+}
 
-static void toast(const std::wstring& t) {
+static void sceneChanged() { g_sceneDirty = g_dirty = true; }
+
+static void toast(const std::wstring& t, bool bad = false) {
     g_toast = t;
-    g_toastUntil = GetTickCount64() + 3500;
-    SetTimer(g_hwnd, 1, 3600, nullptr);
+    g_toastBad = bad;
+    g_toastUntil = GetTickCount64() + (bad ? 6000 : 3500);
+    SetTimer(g_hwnd, 1, bad ? 6100 : 3600, nullptr);
     g_dirty = true;
 }
 
-static inline uint32_t packColor(uint32_t rgb, float k, uint8_t a) {
-    int r = (int)(((rgb >> 16) & 255) * k);
-    int g = (int)(((rgb >> 8) & 255) * k);
-    int b = (int)((rgb & 255) * k);
-    r = r > 255 ? 255 : r; g = g > 255 ? 255 : g; b = b > 255 ? 255 : b;
-    return (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | ((uint32_t)a << 24);
+static Doc* activeDoc() { return g_active >= 0 && g_active < (int)g_docs.size() ? g_docs[(size_t)g_active].get() : nullptr; }
+static Doc* readyDoc() { Doc* d = activeDoc(); return d && d->state == Doc::READY ? d : nullptr; }
+static Doc* findDoc(int id) {
+    for (auto& d : g_docs) if (d->id == id) return d.get();
+    return nullptr;
+}
+static int tabBarH() { return g_fps ? 0 : px(44); }
+static int viewH() { return std::max(1, g_h - tabBarH()); }
+
+// ---------------------------------------------------------------- Ayarlar
+static void loadSettings() {
+    std::wstring p = dataFile(L"settings.ini");
+    if (p.empty()) return;
+    auto geti = [&](const wchar_t* k, int def) { return (int)GetPrivateProfileIntW(L"ayarlar", k, def, p.c_str()); };
+    auto getf = [&](const wchar_t* k, float def) {
+        wchar_t b[64];
+        GetPrivateProfileStringW(L"ayarlar", k, L"", b, 64, p.c_str());
+        return b[0] ? (float)_wtof(b) : def;
+    };
+    g_loader.textures = geti(L"dokular", 1) != 0;
+    g_theme = std::max(0, std::min(2, geti(L"tema", geti(L"koyu_arka_plan", 1) ? 0 : 1)));
+    g_showGrid = geti(L"izgara", 1) != 0;
+    g_showHelp = geti(L"yardim", 1) != 0;
+    g_autoUpdate = geti(L"guncelleme_denetle", 1) != 0;
+    g_mouseSens = std::max(0.1f, std::min(5.f, getf(L"fare_hassasiyeti", 1.0f)));
+    g_fpsSpeed = std::max(1.f, std::min(200.f, getf(L"fps_hiz", 10.f)));
+    g_q.msaa = std::max(0, std::min(8, geti(L"kenar_yumusatma", g_q.msaa)));
+    g_q.aniso = std::max(1, std::min(16, geti(L"doku_filtre", g_q.aniso)));
+    g_q.ao = geti(L"golgeleme", g_q.ao) != 0;
+    g_q.scale = std::max(50, std::min(150, geti(L"cozunurluk", g_q.scale)));
+    T = &THEMES[g_theme];
 }
 
-static inline uint32_t hash3(int x, int y, int z) {
-    uint32_t h = (uint32_t)x * 73856093u ^ (uint32_t)y * 19349663u ^ (uint32_t)z * 83492791u;
-    h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
-    return h;
+static void saveSettings() {
+    std::wstring p = dataFile(L"settings.ini");
+    if (p.empty() || !g_persist) return;
+    auto put = [&](const wchar_t* k, const std::wstring& v) { WritePrivateProfileStringW(L"ayarlar", k, v.c_str(), p.c_str()); };
+    auto putf = [&](const wchar_t* k, float v) { wchar_t b[64]; swprintf(b, 64, L"%.2f", v); put(k, b); };
+    put(L"dokular", g_loader.textures ? L"1" : L"0");
+    put(L"tema", std::to_wstring(g_theme));
+    put(L"izgara", g_showGrid ? L"1" : L"0");
+    put(L"yardim", g_showHelp ? L"1" : L"0");
+    put(L"guncelleme_denetle", g_autoUpdate ? L"1" : L"0");
+    putf(L"fare_hassasiyeti", g_mouseSens);
+    putf(L"fps_hiz", g_fpsSpeed);
+    put(L"kenar_yumusatma", std::to_wstring(g_q.msaa));
+    put(L"doku_filtre", std::to_wstring(g_q.aniso));
+    put(L"golgeleme", std::to_wstring(g_q.ao));
+    put(L"cozunurluk", std::to_wstring(g_q.scale));
 }
 
-// ---------------------------------------------------------------- Mesh üretimi
-static const float FACE_LIGHT[6] = {0.62f, 0.62f, 1.0f, 0.50f, 0.80f, 0.80f};  // +x -x +y -y +z -z
-static const float AO_LEVEL[4] = {0.52f, 0.68f, 0.84f, 1.0f};
-
-static inline bool solidAt(int x, int y, int z) {
-    if (x < 0 || y < g_sliceMin || z < 0 || x >= g_model.sx || y > g_sliceMax || z >= g_model.sz) return false;
-    return g_opaque[g_model.at(x, y, z)] != 0;
+static void applyTitleBarTheme() {
+    static auto set = (HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD))(void*)GetProcAddress(LoadLibraryW(L"dwmapi.dll"), "DwmSetWindowAttribute");
+    if (!set) return;
+    BOOL dark = T->dark;
+    if (FAILED(set(g_hwnd, 20, &dark, sizeof(dark)))) set(g_hwnd, 19, &dark, sizeof(dark));
+    COLORREF cap = RGB(T->side >> 16 & 255, T->side >> 8 & 255, T->side & 255);
+    set(g_hwnd, 35, &cap, sizeof(cap));  // Windows 11: başlık çubuğu sekmelerle aynı renk
 }
 
-static inline uint16_t idAt(int x, int y, int z) {
-    if (x < 0 || y < g_sliceMin || z < 0 || x >= g_model.sx || y > g_sliceMax || z >= g_model.sz) return 0;
-    return g_model.at(x, y, z);
+static void setTheme(int i) {
+    g_theme = i;
+    T = &THEMES[i];
+    applyTitleBarTheme();
+    saveSettings();
+    sceneChanged();
 }
 
-// yüz f: 0:+x 1:-x 2:+y 3:-y 4:+z 5:-z
-static const int FDIR[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+// ---------------------------------------------------------------- Son açılanlar ve önizlemeler
+static const int THUMB_W = 320, THUMB_H = 180;
 
-static void emitModel(std::vector<Vtx>& out, int x, int y, int z, uint16_t id, float noise) {
-    const BlockModel& bm = g_models[id];
-    for (const MQuad& q : bm.quads) {
-        if (q.cull >= 0) {
-            uint16_t nid = idAt(x + FDIR[q.cull][0], y + FDIR[q.cull][1], z + FDIR[q.cull][2]);
-            if (nid) {
-                int opp = q.cull ^ 1;
-                if (g_solidFaces[nid] & (1 << opp)) continue;
-                if (bm.groupCull && g_cullGroup[nid] == g_cullGroup[id] && (g_fullFaces[nid] & (1 << opp))) continue;
-            }
-        }
-        float light = q.shade * noise;
-        Vtx v[4];
-        int aov[4] = {3, 3, 3, 3};
-        bool doAO = q.ao && q.aoDir >= 0 && !bm.translucent;
-        int a = 0, u = 0, w = 0, bx = x, by = y, bz = z;
-        if (doAO) {
-            a = q.aoDir >> 1; u = (a + 1) % 3; w = (a + 2) % 3;
-            if (q.onBoundary) { bx += FDIR[q.aoDir][0]; by += FDIR[q.aoDir][1]; bz += FDIR[q.aoDir][2]; }
-        }
-        for (int c = 0; c < 4; c++) {
-            int lvl = 3;
-            if (doAO) {
-                int su = q.p[c][u] > 0.99f ? 1 : q.p[c][u] < 0.01f ? -1 : 0;
-                int sv = q.p[c][w] > 0.99f ? 1 : q.p[c][w] < 0.01f ? -1 : 0;
-                int d1[3] = {0, 0, 0}, d2[3] = {0, 0, 0};
-                d1[u] = su; d2[w] = sv;
-                bool s1 = su && solidAt(bx + d1[0], by + d1[1], bz + d1[2]);
-                bool s2 = sv && solidAt(bx + d2[0], by + d2[1], bz + d2[2]);
-                bool cr = su && sv && solidAt(bx + d1[0] + d2[0], by + d1[1] + d2[1], bz + d1[2] + d2[2]);
-                lvl = (s1 && s2) ? 0 : 3 - (int)s1 - (int)s2 - (int)cr;
-            }
-            aov[c] = lvl;
-            v[c].x = x + q.p[c][0]; v[c].y = y + q.p[c][1]; v[c].z = z + q.p[c][2];
-            v[c].u = q.uv[c][0]; v[c].v = q.uv[c][1];
-            v[c].rgba = packColor(q.color, light * AO_LEVEL[lvl], q.alpha);
-        }
-        if (aov[0] + aov[2] < aov[1] + aov[3]) {
-            out.push_back(v[1]); out.push_back(v[2]); out.push_back(v[3]); out.push_back(v[0]);
-        } else {
-            out.push_back(v[0]); out.push_back(v[1]); out.push_back(v[2]); out.push_back(v[3]);
-        }
+static std::wstring thumbPath(const std::wstring& path) {
+    uint64_t h = 1469598103934665603ull;
+    for (wchar_t c : path) { h ^= (uint64_t)towlower(c); h *= 1099511628211ull; }
+    std::wstring d = dataFile(L"onizleme");
+    if (d.empty()) return L"";
+    if (g_persist) CreateDirectoryW(d.c_str(), nullptr);
+    wchar_t b[32];
+    swprintf(b, 32, L"\\%016llx.rgb", (unsigned long long)h);
+    return d + b;
+}
+
+static void dropThumb(Recent& r) {
+    if (r.thumb) glDeleteTextures(1, &r.thumb);
+    r.thumb = 0;
+    r.loaded = false;
+}
+
+static void ensureThumb(Recent& r) {
+    if (r.loaded) return;
+    r.loaded = true;
+    std::string d = readAll(thumbPath(r.path));
+    if (d.size() != (size_t)THUMB_W * THUMB_H * 3) return;
+    glGenTextures(1, &r.thumb);
+    glBindTexture(GL_TEXTURE_2D, r.thumb);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, THUMB_W, THUMB_H, 0, GL_RGB, GL_UNSIGNED_BYTE, d.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
+}
+
+static void loadRecent() {
+    std::string all = readAll(dataFile(L"recent.txt"));
+    size_t s = 0;
+    while (s < all.size() && g_recent.size() < MAX_RECENT) {
+        size_t e = all.find('\n', s);
+        if (e == std::string::npos) e = all.size();
+        std::string line = all.substr(s, e - s);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (!line.empty()) { Recent r; r.path = widen(line); g_recent.push_back(r); }
+        s = e + 1;
     }
 }
-
-static void rebuildMesh() {
-    auto t0 = std::chrono::steady_clock::now();
-    std::vector<Vtx> op, tr;
-    if (g_hasModel) {
-        op.reserve(std::min<size_t>((size_t)g_model.blockCount * 8 + 1024, 32u << 20));
-        const Model& m = g_model;
-        bool tex = g_textures && g_res.isOpen();
-        int y0 = g_singleLayer ? g_sliceMax : g_sliceMin;
-        for (int y = y0; y <= g_sliceMax; y++)
-            for (int z = 0; z < m.sz; z++) {
-                const uint16_t* row = &m.cells[m.idx(0, y, z)];
-                for (int x = 0; x < m.sx; x++) {
-                    uint16_t id = row[x];
-                    if (!id || g_models[id].quads.empty()) continue;
-                    float noise = tex && g_models[id].fromJar ? 1.0f : 0.95f + (hash3(x, y, z) & 255) / 255.f * 0.08f;
-                    emitModel(g_models[id].translucent ? tr : op, x, y, z, id, noise);
-                }
-            }
-    }
-    auto t1 = std::chrono::steady_clock::now();
-    g_meshOpaque.upload(op);
-    g_meshTrans.upload(tr);
-    g_lastMeshMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    g_lastCpuMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    g_dirty = true;
+static void saveRecent() {
+    std::string s;
+    for (auto& r : g_recent) s += narrow(r.path) + "\n";
+    writeAll(dataFile(L"recent.txt"), s);
 }
-
-static void applySlice() {
-    if (!g_hasModel) return;
-    g_sliceMax = std::max(0, std::min(g_model.sy - 1, g_sliceMax));
-    g_sliceMin = g_singleLayer ? g_sliceMax : 0;
-    rebuildMesh();
+static void addRecent(const std::wstring& path) {
+    if (!g_persist) return;
+    Recent n;
+    n.path = path;
+    for (size_t i = 0; i < g_recent.size(); i++)
+        if (_wcsicmp(g_recent[i].path.c_str(), path.c_str()) == 0) { n = g_recent[i]; g_recent.erase(g_recent.begin() + (ptrdiff_t)i); break; }
+    n.exists = true;
+    g_recent.insert(g_recent.begin(), n);
+    while (g_recent.size() > MAX_RECENT) {
+        dropThumb(g_recent.back());
+        DeleteFileW(thumbPath(g_recent.back().path).c_str());
+        g_recent.pop_back();
+    }
+    saveRecent();
+}
+static void removeRecent(size_t i) {
+    dropThumb(g_recent[i]);
+    if (g_persist) DeleteFileW(thumbPath(g_recent[i].path).c_str());
+    g_recent.erase(g_recent.begin() + (ptrdiff_t)i);
+    saveRecent();
 }
 
 // ---------------------------------------------------------------- Kamera
-static void fitCamera() {
-    if (!g_hasModel) { g_tx = g_ty = g_tz = 0; g_dist = 30; return; }
-    g_tx = g_model.sx * 0.5f;
-    g_ty = g_model.sy * 0.4f;
-    g_tz = g_model.sz * 0.5f;
-    float r = 0.5f * sqrtf((float)g_model.sx * g_model.sx + (float)g_model.sy * g_model.sy + (float)g_model.sz * g_model.sz);
-    g_dist = std::max(6.f, r / tanf(FOV * 0.5f * 3.14159265f / 180.f) * 1.05f);
-    g_yaw = 0.7854f;
-    g_pitch = 0.55f;
-    g_dirty = true;
+static void fitCamera(Doc& d) {
+    if (!d.data) return;
+    const Model& m = d.data->model;
+    Camera& c = d.cam;
+    c.tx = m.sx * 0.5f; c.ty = m.sy * 0.4f; c.tz = m.sz * 0.5f;
+    float r = 0.5f * sqrtf((float)m.sx * m.sx + (float)m.sy * m.sy + (float)m.sz * m.sz);
+    c.dist = std::max(6.f, r / tanf(FOV * 0.5f * 3.14159265f / 180.f) * 1.05f);
+    c.yaw = 0.7854f;
+    c.pitch = 0.55f;
+    sceneChanged();
 }
 
-static void cameraVectors(float eye[3], float right[3], float up[3], float fwd[3]) {
-    float cp = cosf(g_pitch), sp = sinf(g_pitch);
-    // Yörünge ve FPS aynı yaw/pitch'i kullanır: bakış yönü = -(cp*sin yaw, sp, cp*cos yaw)
-    fwd[0] = -cp * sinf(g_yaw); fwd[1] = -sp; fwd[2] = -cp * cosf(g_yaw);
-    if (g_fps) {
-        eye[0] = g_ex; eye[1] = g_ey; eye[2] = g_ez;
-    } else {
-        eye[0] = g_tx - g_dist * fwd[0];
-        eye[1] = g_ty - g_dist * fwd[1];
-        eye[2] = g_tz - g_dist * fwd[2];
-    }
-    right[0] = -fwd[2]; right[1] = 0; right[2] = fwd[0];
-    float l = sqrtf(right[0] * right[0] + right[2] * right[2]);
-    if (l < 1e-6f) { right[0] = 1; right[2] = 0; l = 1; }
-    right[0] /= l; right[2] /= l;
+static void cameraVectors(const Camera& c, bool fps, float eye[3], float right[3], float up[3], float fwd[3]) {
+    float cp = cosf(c.pitch), sp = sinf(c.pitch);
+    fwd[0] = -cp * sinf(c.yaw); fwd[1] = -sp; fwd[2] = -cp * cosf(c.yaw);
+    if (fps) { eye[0] = c.ex; eye[1] = c.ey; eye[2] = c.ez; }
+    else { eye[0] = c.tx - c.dist * fwd[0]; eye[1] = c.ty - c.dist * fwd[1]; eye[2] = c.tz - c.dist * fwd[2]; }
+    right[0] = cosf(c.yaw); right[1] = 0; right[2] = -sinf(c.yaw);
     up[0] = right[1] * fwd[2] - right[2] * fwd[1];
     up[1] = right[2] * fwd[0] - right[0] * fwd[2];
     up[2] = right[0] * fwd[1] - right[1] * fwd[0];
 }
 
-// ---------------------------------------------------------------- Metin
-static void buildFonts() {
-    int dpi = GetDeviceCaps(g_hdc, LOGPIXELSY);
-    int sizes[3] = {10, 10, 24}, weights[3] = {FW_NORMAL, FW_BOLD, FW_BOLD};
-    for (int i = 0; i < 3; i++) {
-        g_fonts[i] = CreateFontW(-MulDiv(sizes[i], dpi, 72), 0, 0, 0, weights[i], 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
-                                 CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        g_fontBases[i] = glGenLists(0x180);
-        SelectObject(g_hdc, g_fonts[i]);
-        wglUseFontBitmapsW(g_hdc, 0, 0x180, g_fontBases[i]);
-        TEXTMETRICW tm;
-        GetTextMetricsW(g_hdc, &tm);
-        g_fontAscents[i] = tm.tmAscent;
-        g_fontHeights[i] = tm.tmHeight;
+static void exitFps() {
+    if (!g_fps) return;
+    if (Doc* d = activeDoc()) {
+        float eye[3], right[3], up[3], fwd[3];
+        Camera& c = d->cam;
+        cameraVectors(c, true, eye, right, up, fwd);
+        c.dist = std::max(4.f, std::min(c.dist, 40.f));  // aynı görüşü koru
+        c.tx = eye[0] + fwd[0] * c.dist; c.ty = eye[1] + fwd[1] * c.dist; c.tz = eye[2] + fwd[2] * c.dist;
     }
-    SelectObject(g_hdc, g_fonts[0]);
-    g_lineH = g_fontHeights[0] + MulDiv(4, dpi, 96);
+    g_fps = false;
+    ClipCursor(nullptr);
+    while (ShowCursor(TRUE) < 0) {}
+    sceneChanged();
 }
 
-static int textWidth(const std::wstring& s, int font = 0) {
-    SelectObject(g_hdc, g_fonts[font]);
-    SIZE sz{};
-    GetTextExtentPoint32W(g_hdc, s.c_str(), (int)s.size(), &sz);
-    SelectObject(g_hdc, g_fonts[0]);
-    return sz.cx;
+static void enterFps() {
+    Doc* d = readyDoc();
+    if (!d || g_fps) return;
+    float eye[3], right[3], up[3], fwd[3];
+    cameraVectors(d->cam, false, eye, right, up, fwd);
+    d->cam.ex = eye[0]; d->cam.ey = eye[1]; d->cam.ez = eye[2];
+    g_fps = true;
+    g_dragL = g_dragR = false;
+    ReleaseCapture();
+    g_rawDx = g_rawDy = 0;
+    POINT c{g_w / 2, g_h / 2};
+    ClientToScreen(g_hwnd, &c);
+    SetCursorPos(c.x, c.y);
+    RECT clip{c.x - 1, c.y - 1, c.x + 1, c.y + 1};
+    ClipCursor(&clip);
+    while (ShowCursor(FALSE) >= 0) {}
+    sceneChanged();
 }
 
-static void drawText(int x, int y, const std::wstring& s, uint32_t rgb = 0xFFFFFF, int font = 0) {
-    if (s.empty() || y + g_fontHeights[font] < 0 || y > g_h) return;
-    std::vector<unsigned short> codes(s.size());
-    for (size_t i = 0; i < s.size(); i++) codes[i] = s[i] < 0x180 ? (unsigned short)s[i] : (unsigned short)'?';
-    glColor3ub((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
-    glRasterPos2i(std::max(0, x), y + g_fontAscents[font]);
-    glListBase(g_fontBases[font]);
-    glCallLists((GLsizei)codes.size(), GL_UNSIGNED_SHORT, codes.data());
+// ---------------------------------------------------------------- Parça yönetimi
+static SliceKey desiredKey(const Doc& d, int cy) {
+    SliceKey k;
+    k.lo = std::max(cy * CHUNK, d.sliceMin);
+    k.hi = std::min(std::min(cy * CHUNK + CHUNK - 1, d.data->model.sy - 1), d.sliceMax);
+    if (k.empty()) { k = SliceKey(); return k; }
+    k.below = k.lo > d.sliceMin;
+    k.above = k.hi < d.sliceMax;
+    return k;
 }
 
-// Metni soldan kısaltır: "...\klasör\alt"
-static std::wstring ellipsizeLeft(const std::wstring& s, int maxW, int font = 0) {
-    if (textWidth(s, font) <= maxW) return s;
-    for (size_t cut = 1; cut < s.size(); cut++) {
-        std::wstring t = L"..." + s.substr(cut);
-        if (textWidth(t, font) <= maxW) return t;
+static void releaseMeshes(Doc& d) {
+    for (Chunk& c : d.chunks) { c.opaque.release(); c.trans.release(); c.epoch = c.queuedEpoch = 0; }
+}
+
+static void cancelMeshQueue() {
+    for (const MeshJob& j : g_pool.clearQueue())
+        if (Doc* d = findDoc(j.docId))
+            if (j.chunk < (int)d->chunks.size()) d->chunks[(size_t)j.chunk].queuedEpoch = 0;
+}
+
+static void uploadAtlas() {
+    std::lock_guard<std::mutex> lk(g_loader.resMtx);
+    Resources& r = g_loader.res;
+    if (!g_atlasTex) glGenTextures(1, &g_atlasTex);
+    else if (!r.atlasDirty()) return;
+    glBindTexture(GL_TEXTURE_2D, g_atlasTex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    for (int l = 0; l < Resources::LEVELS; l++)
+        glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA8, Resources::ATLAS >> l, Resources::ATLAS >> l, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     r.atlasLevel(l).data());
+    glTexParameteri(GL_TEXTURE_2D, 0x813C /*BASE_LEVEL*/, 0);
+    glTexParameteri(GL_TEXTURE_2D, 0x813D /*MAX_LEVEL*/, Resources::LEVELS - 1);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F /*CLAMP_TO_EDGE*/);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
+    r.clearDirty();
+}
+
+static double sinceOpen(const Doc& d) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d.openedAt).count();
+}
+
+// Hazır parçaları ekran kartına yükler (kare başına süre sınırıyla) ve sıradaki parçaları,
+// kameraya en yakından başlayarak, çekirdeklere dağıtır.
+static void pumpMeshes() {
+    g_pool.takeResults(g_ready);
+    auto t0 = std::chrono::steady_clock::now();
+    while (!g_ready.empty()) {
+        MeshResult r = std::move(g_ready.front());
+        g_ready.pop_front();
+        Doc* d = findDoc(r.docId);
+        if (!d || r.epoch != d->epoch || r.chunk >= (int)d->chunks.size()) continue;
+        Chunk& c = d->chunks[(size_t)r.chunk];
+        if (c.queuedEpoch != r.epoch || !(c.queuedKey == r.key)) continue;
+        c.opaque.upload(r.opaque);
+        c.trans.upload(r.trans);
+        c.epoch = r.epoch; c.key = r.key; c.queuedEpoch = 0;
+        if (d->firstMs == 0 && c.opaque.count) d->firstMs = sinceOpen(*d);
+        if (d == activeDoc()) sceneChanged();
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(6)) break;
     }
-    return L"...";
+
+    Doc* d = readyDoc();
+    if (!d) return;
+    if (d->setTag != g_loader.tag() && !d->building) {  // doku açıldı/kapandı ya da jar değişti
+        d->building = true;
+        LoadJob j;
+        j.type = LoadJob::BUILD_SET; j.docId = d->id; j.data = d->data;
+        g_loader.push(std::move(j), true);
+    }
+    int prevPending = d->pending;
+    d->pending = d->usedChunks = 0;
+    bool stale = d->building && (d->setTag >> 1) != g_loader.resVersion && d->set->textured;
+    struct Cand { float dist; int i; };
+    static std::vector<Cand> cand;
+    cand.clear();
+    float eye[3], rt[3], up[3], fw[3];
+    cameraVectors(d->cam, g_fps, eye, rt, up, fw);
+    const DocData& dd = *d->data;
+    for (int cy = 0, i = 0; cy < dd.ncy; cy++) {
+        SliceKey want = desiredKey(*d, cy);
+        for (int cz = 0; cz < dd.ncz; cz++)
+            for (int cx = 0; cx < dd.ncx; cx++, i++) {
+                if (want.empty() || !dd.chunkUsed[(size_t)i]) continue;
+                d->usedChunks++;
+                const Chunk& c = d->chunks[(size_t)i];
+                if (c.epoch == d->epoch && c.key == want) continue;
+                d->pending++;
+                if (stale || (c.queuedEpoch == d->epoch && c.queuedKey == want)) continue;
+                float dx = (cx + 0.5f) * CHUNK - eye[0], dy = (cy + 0.5f) * CHUNK - eye[1], dz = (cz + 0.5f) * CHUNK - eye[2];
+                cand.push_back({dx * dx + dy * dy + dz * dz, i});
+            }
+    }
+    int room = g_pool.workers() * 8 - g_pool.outstanding() - (int)g_ready.size();
+    if (room > 0 && !cand.empty()) {
+        size_t n = std::min(cand.size(), (size_t)room);
+        std::partial_sort(cand.begin(), cand.begin() + (ptrdiff_t)n, cand.end(), [](const Cand& a, const Cand& b) { return a.dist < b.dist; });
+        std::vector<MeshJob> jobs;
+        for (size_t k = 0; k < n; k++) {
+            MeshJob j;
+            j.docId = d->id; j.chunk = cand[k].i; j.epoch = d->epoch;
+            j.key = desiredKey(*d, cand[k].i / (dd.ncx * dd.ncz));
+            j.sliceMin = d->sliceMin; j.sliceMax = d->sliceMax; j.ao = g_q.ao != 0;
+            j.data = d->data; j.set = d->set;
+            Chunk& c = d->chunks[(size_t)j.chunk];
+            c.queuedEpoch = d->epoch; c.queuedKey = j.key;
+            jobs.push_back(std::move(j));
+        }
+        g_pool.push(jobs);
+    }
+    if (d->pending != prevPending) g_dirty = true;
+    if (!d->pending && !d->everComplete) { d->everComplete = true; d->totalMs = sinceOpen(*d); g_dirty = true; }
 }
 
-static void fillRect(int x, int y, int w, int h, uint32_t rgb, float a) {
-    glColor4ub((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, (GLubyte)(a * 255));
-    glBegin(GL_QUADS);
-    glVertex2i(x, y); glVertex2i(x + w, y); glVertex2i(x + w, y + h); glVertex2i(x, y + h);
-    glEnd();
+static void applySlice(Doc& d) {
+    int top = d.data->model.sy - 1;
+    d.sliceMax = std::max(0, std::min(top, d.sliceMax));
+    d.sliceMin = d.single ? d.sliceMax : 0;
+    sceneChanged();
 }
 
-// ---------------------------------------------------------------- Çizim
-static void drawGridAndBounds() {
-    if (!g_hasModel) return;
-    const Model& m = g_model;
+static bool busy() {
+    if (g_loader.busy() || g_pool.outstanding() > 0 || !g_ready.empty()) return true;
+    Doc* d = readyDoc();
+    return d && (d->pending || d->building);
+}
+
+// ---------------------------------------------------------------- Sahne çizimi
+static void drawGridAndBounds(const Doc& d) {
+    const Model& m = d.data->model;
+    auto c4 = [](uint32_t c, int a) { glColor4ub(c >> 16 & 255, c >> 8 & 255, c & 255, (GLubyte)a); };
     glLineWidth(1.0f);
     glBegin(GL_LINES);
-    // Zemin ızgarası
-    int pad = 0;
-    uint32_t gc = g_darkBg ? 0x3A4250 : 0xB8BEC8;
-    glColor4ub((gc >> 16) & 255, (gc >> 8) & 255, gc & 255, 160);
+    c4(T->grid, 150);
     int step = std::max(1, std::max(m.sx, m.sz) / 128);
-    for (int x = -pad; x <= m.sx + pad; x += step) { glVertex3f((float)x, 0.f, (float)-pad); glVertex3f((float)x, 0.f, (float)(m.sz + pad)); }
-    for (int z = -pad; z <= m.sz + pad; z += step) { glVertex3f((float)-pad, 0.f, (float)z); glVertex3f((float)(m.sx + pad), 0.f, (float)z); }
-    // Sınır kutusu
-    glColor4ub(255, 190, 60, 200);
+    for (int x = 0; x <= m.sx; x += step) { glVertex3f((float)x, 0.f, 0.f); glVertex3f((float)x, 0.f, (float)m.sz); }
+    for (int z = 0; z <= m.sz; z += step) { glVertex3f(0.f, 0.f, (float)z); glVertex3f((float)m.sx, 0.f, (float)z); }
+    c4(T->warn, 190);
     float X = (float)m.sx, Y = (float)m.sy, Z = (float)m.sz;
     float e[12][6] = {{0, 0, 0, X, 0, 0}, {0, 0, Z, X, 0, Z}, {0, Y, 0, X, Y, 0}, {0, Y, Z, X, Y, Z},
                       {0, 0, 0, 0, Y, 0}, {X, 0, 0, X, Y, 0}, {0, 0, Z, 0, Y, Z}, {X, 0, Z, X, Y, Z},
                       {0, 0, 0, 0, 0, Z}, {X, 0, 0, X, 0, Z}, {0, Y, 0, 0, Y, Z}, {X, Y, 0, X, Y, Z}};
     for (auto& l : e) { glVertex3f(l[0], l[1], l[2]); glVertex3f(l[3], l[4], l[5]); }
-    // Kesit düzlemi
-    if (g_sliceMax < m.sy - 1 || g_singleLayer) {
-        float yy = (float)g_sliceMax + 1.f;
-        glColor4ub(90, 200, 255, 220);
-        glVertex3f(0, yy, 0); glVertex3f(X, yy, 0);
-        glVertex3f(X, yy, 0); glVertex3f(X, yy, Z);
-        glVertex3f(X, yy, Z); glVertex3f(0, yy, Z);
-        glVertex3f(0, yy, Z); glVertex3f(0, yy, 0);
+    if (d.sliceMax < m.sy - 1 || d.single) {
+        float yy = (float)d.sliceMax + 1.f;
+        c4(T->accentHi, 230);
+        glVertex3f(0, yy, 0); glVertex3f(X, yy, 0); glVertex3f(X, yy, 0); glVertex3f(X, yy, Z);
+        glVertex3f(X, yy, Z); glVertex3f(0, yy, Z); glVertex3f(0, yy, Z); glVertex3f(0, yy, 0);
     }
     glEnd();
-    // Eksen okları (X kırmızı, Z mavi)
-    glLineWidth(3.0f);
+    glLineWidth(3.0f);  // eksenler: X kırmızı, Y yeşil, Z mavi
     glBegin(GL_LINES);
     float al = std::max(3.f, std::min(X, Z) * 0.25f);
     glColor3ub(230, 70, 70); glVertex3f(0, 0.01f, 0); glVertex3f(al, 0.01f, 0);
@@ -429,745 +595,913 @@ static void drawGridAndBounds() {
     glLineWidth(1.0f);
 }
 
-static void drawBackground() {
-    glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0, 1, 0, 1, -1, 1);
-    glMatrixMode(GL_MODELVIEW); glLoadIdentity();
-    glDisable(GL_DEPTH_TEST);
-    glBegin(GL_QUADS);
-    if (g_darkBg) { glColor3ub(18, 22, 30); glVertex2f(0, 0); glVertex2f(1, 0); glColor3ub(44, 54, 72); glVertex2f(1, 1); glVertex2f(0, 1); }
-    else { glColor3ub(196, 206, 220); glVertex2f(0, 0); glVertex2f(1, 0); glColor3ub(150, 190, 235); glVertex2f(1, 1); glVertex2f(0, 1); }
-    glEnd();
-}
-
-// ---------------------------------------------------------------- Arayüz (menü)
-static void strokeRect(int x, int y, int w, int h, uint32_t rgb, float a) {
-    glColor4ub((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, (GLubyte)(a * 255));
-    glBegin(GL_LINE_LOOP);
-    glVertex2f(x + 0.5f, y + 0.5f); glVertex2f(x + w - 0.5f, y + 0.5f);
-    glVertex2f(x + w - 0.5f, y + h - 0.5f); glVertex2f(x + 0.5f, y + h - 0.5f);
-    glEnd();
-}
-
-static bool isHot(int x, int y, int w, int h) {
-    return g_mouseX >= x && g_mouseX < x + w && g_mouseY >= y && g_mouseY < y + h;
-}
-
-enum BtnStyle { BS_NORMAL, BS_PRIMARY, BS_ACCENT, BS_GHOST };
-
-static void uiButton(int id, int x, int y, int w, int h, const std::wstring& label, int style = BS_NORMAL, bool center = true) {
-    bool hot = isHot(x, y, w, h);
-    uint32_t bg = 0x2A3446, border = 0x4A5870, fg = 0xF0F0F0;
-    if (style == BS_PRIMARY) { bg = 0x2F6FD6; border = 0x5A93F0; }
-    else if (style == BS_ACCENT) { bg = 0x1E8A4A; border = 0x3FC07A; }
-    else if (style == BS_GHOST) { bg = 0x1A2130; border = 0x2E384A; fg = 0xC8D0DC; }
-    if (hot) {
-        bg = ((std::min(255u, ((bg >> 16) & 255) + 28)) << 16) | ((std::min(255u, ((bg >> 8) & 255) + 28)) << 8) |
-             std::min(255u, (bg & 255) + 28);
-        border = 0xFFC34A;
-    }
-    fillRect(x, y, w, h, bg, 0.95f);
-    strokeRect(x, y, w, h, border, 1.0f);
-    int tw = textWidth(label, 1);
-    drawText(center ? x + (w - tw) / 2 : x + g_lineH / 2, y + (h - g_fontHeights[1]) / 2, label, fg, 1);
-    g_buttons.push_back({x, y, w, h, id});
-}
-
-static std::wstring fileNameOf(const std::wstring& p) {
-    size_t sl = p.find_last_of(L"\\/");
-    return sl == std::wstring::npos ? p : p.substr(sl + 1);
-}
-static std::wstring dirOf(const std::wstring& p) {
-    size_t sl = p.find_last_of(L"\\/");
-    return sl == std::wstring::npos ? L"" : p.substr(0, sl);
-}
-
-static std::wstring updateButtonLabel() {
-    std::string latest;
-    { std::lock_guard<std::mutex> lk(g_upd.mtx); latest = g_upd.latest; }
-    switch (g_upd.phase.load()) {
-    case UpdateState::CHECKING: return L"Denetleniyor...";
-    case UpdateState::UPTODATE: return L"Program güncel (v" APP_VERSION_W L")";
-    case UpdateState::AVAILABLE: return L"Güncelle: v" + widen(latest);
-    case UpdateState::DOWNLOADING: {
-        wchar_t b[96];
-        double got = g_upd.got / 1048576.0, tot = g_upd.total / 1048576.0;
-        if (tot > 0) swprintf(b, 96, L"İndiriliyor %.1f / %.1f MB", got, tot);
-        else swprintf(b, 96, L"İndiriliyor...");
-        return b;
-    }
-    case UpdateState::READY: return L"Yeniden başlatılıyor...";
-    case UpdateState::FAILED: return g_updFromDownload ? L"Güncelleme başarısız - tekrar dene" : L"Denetlenemedi - tekrar dene";
-    default: return L"Güncellemeleri denetle";
-    }
-}
-
-static void drawMenu() {
-    int L = g_lineH;
-    int bh = L * 2;                 // buton yüksekliği
-    int gap = L / 2;
-    // Arka plan karartma
-    fillRect(0, 0, g_w, g_h, 0x0B0F16, g_hasModel ? 0.72f : 0.35f);
-
-    int leftW = std::max(L * 14, textWidth(L"Güncelleme başarısız - tekrar dene", 1) + L * 2);
-    int rightW = std::max(L * 22, std::min(g_w - leftW - L * 6, L * 34));
-    int totalW = leftW + L * 2 + rightW;
-    int panelH = std::min(g_h - L, L * 27);
-    int px = std::max(L, (g_w - totalW) / 2 - L), py = std::max(L, (g_h - panelH) / 2);
-    fillRect(px, py, totalW + L * 2, panelH, 0x121826, 0.92f);
-    strokeRect(px, py, totalW + L * 2, panelH, 0x2E384A, 1.0f);
-
-    int x = px + L, y = py + L;
-    drawText(x, y, L"YukasuBuildLooker", 0xFFC34A, 2);
-    int tw = textWidth(L"YukasuBuildLooker", 2);
-    drawText(x + tw + L / 2, y + g_fontHeights[2] - g_fontHeights[0] - 4, L"v" APP_VERSION_W, 0x8890A0);
-    drawText(x, y + g_fontHeights[2], L"Minecraft şematik 3D görüntüleyici", 0x9AA4B4);
-    int top = y + g_fontHeights[2] + L * 3;
-
-    if (g_menuPage == PAGE_MAIN) {
-        int by = top;
-        uiButton(B_OPEN, x, by, leftW, bh, L"Şematik Aç", BS_PRIMARY); by += bh + gap;
-        if (g_hasModel) { uiButton(B_RESUME, x, by, leftW, bh, L"Görüntülemeye Dön"); by += bh + gap; }
-        uiButton(B_SETTINGS, x, by, leftW, bh, L"Ayarlar"); by += bh + gap;
-        int ph = g_upd.phase;
-        uiButton(B_UPDATE, x, by, leftW, bh, updateButtonLabel(), ph == UpdateState::AVAILABLE ? BS_ACCENT : BS_NORMAL);
-        by += bh + gap;
-        if (ph == UpdateState::AVAILABLE) {
-            drawText(x, by - gap / 2, L"Tek tıkla indirip yeniden başlatır", 0x7FD89F);
-            by += L;
-        }
-        uiButton(B_QUIT, x, by, leftW, bh, L"Çıkış", BS_GHOST);
-
-        // Son açılanlar
-        int rx = x + leftW + L * 2;
-        drawText(rx, top - L - 2, L"Son açılanlar", 0xE8E8E8, 1);
-        int rowH = L * 2 + L / 3;
-        int maxRows = std::max(1, (py + panelH - L * 3 - top) / (rowH + 4));
-        if (g_recent.empty()) {
-            fillRect(rx, top, rightW, rowH * 2, 0x1A2130, 0.9f);
-            drawText(rx + L / 2, top + L / 2, L"Henüz açılmış şematik yok.", 0x9AA4B4);
-            drawText(rx + L / 2, top + L / 2 + L, L"Şematik Aç'a bas ya da dosyayı pencereye sürükle.", 0x9AA4B4);
-        } else {
-            for (int i = 0; i < (int)g_recent.size() && i < maxRows; i++) {
-                const std::wstring& p = g_recent[(size_t)i];
-                int ry = top + i * (rowH + 4);
-                bool exists = GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
-                bool hot = isHot(rx, ry, rightW, rowH);
-                fillRect(rx, ry, rightW, rowH, hot ? 0x2A3446 : 0x1A2130, 0.95f);
-                if (hot) strokeRect(rx, ry, rightW, rowH, 0xFFC34A, 1.0f);
-                std::wstring num = std::to_wstring(i + 1);
-                drawText(rx + L / 2, ry + (rowH - g_fontHeights[1]) / 2, num, 0x6A7488, 1);
-                int tx = rx + L * 3 / 2 + textWidth(L"10", 1) / 2;
-                drawText(tx, ry + 3, ellipsizeLeft(fileNameOf(p), rightW - (tx - rx) - L, 1), exists ? 0xFFFFFF : 0x80808A, 1);
-                std::wstring sub = exists ? dirOf(p) : L"(dosya bulunamadı) " + dirOf(p);
-                drawText(tx, ry + 3 + L, ellipsizeLeft(sub, rightW - (tx - rx) - L), exists ? 0x8C96A8 : 0xB86A6A);
-                g_buttons.push_back({rx, ry, rightW, rowH, B_RECENT0 + i});
+struct Frustum {
+    float p[6][4];
+    void fromGl() {
+        float P[16], M[16], C[16];
+        glGetFloatv(GL_PROJECTION_MATRIX, P);
+        glGetFloatv(GL_MODELVIEW_MATRIX, M);
+        for (int c = 0; c < 4; c++)
+            for (int r = 0; r < 4; r++) {
+                C[c * 4 + r] = 0;
+                for (int k = 0; k < 4; k++) C[c * 4 + r] += P[k * 4 + r] * M[c * 4 + k];
             }
-            int cy = top + std::min((int)g_recent.size(), maxRows) * (rowH + 4) + 4;
-            std::wstring cl = L"Listeyi temizle";
-            int cw = textWidth(cl) + L;
-            bool hot = isHot(rx + rightW - cw, cy, cw, L + 4);
-            drawText(rx + rightW - cw + L / 2, cy + 2, cl, hot ? 0xFFC34A : 0x7A8496);
-            g_buttons.push_back({rx + rightW - cw, cy, cw, L + 4, B_RECENT_CLEAR});
-        }
-        drawText(x, py + panelH - L * 3 / 2, L"İpucu: dosyayı pencereye sürükleyip bırakabilirsin.  Desteklenen: .schem  .litematic  .bp (Axiom)  .schematic  .nbt",
-                 0x6A7488);
-    } else {
-        // Ayarlar
-        drawText(x, top - L - 2, L"Ayarlar", 0xE8E8E8, 1);
-        int rowH = L * 17 / 10, y2 = top;
-        int labelW = L * 16, valW = L * 12;
-        auto onOff = [](bool b) { return std::wstring(b ? L"Açık" : L"Kapalı"); };
-        auto row = [&](const std::wstring& label, int id, const std::wstring& val) {
-            drawText(x, y2 + (rowH - g_fontHeights[0]) / 2, label, 0xD8DEE8);
-            uiButton(id, x + labelW, y2, valW, rowH - 6, val);
-            y2 += rowH + 2;
-        };
-        auto stepper = [&](const std::wstring& label, int idMinus, int idPlus, const std::wstring& val) {
-            drawText(x, y2 + (rowH - g_fontHeights[0]) / 2, label, 0xD8DEE8);
-            int sw = rowH - 6;
-            uiButton(idMinus, x + labelW, y2, sw, rowH - 6, L"-");
-            int vw = valW - 2 * sw - 8;
-            int vtw = textWidth(val, 1);
-            fillRect(x + labelW + sw + 4, y2, vw, rowH - 6, 0x1A2130, 0.95f);
-            drawText(x + labelW + sw + 4 + (vw - vtw) / 2, y2 + (rowH - 6 - g_fontHeights[1]) / 2, val, 0xFFFFFF, 1);
-            uiButton(idPlus, x + labelW + valW - sw, y2, sw, rowH - 6, L"+");
-            y2 += rowH + 2;
-        };
-        row(L"Dokular", B_SET_TEX, onOff(g_textures));
-        row(L"Arka plan", B_SET_BG, g_darkBg ? L"Koyu" : L"Açık");
-        row(L"Zemin ızgarası", B_SET_GRID, onOff(g_showGrid));
-        row(L"Yardım metni", B_SET_HELP, onOff(g_showHelp));
-        wchar_t b[32];
-        swprintf(b, 32, L"%.1f", g_mouseSens);
-        stepper(L"FPS fare hassasiyeti", B_SENS_MINUS, B_SENS_PLUS, b);
-        swprintf(b, 32, L"%.0f blok/sn", g_fpsSpeed);
-        stepper(L"FPS hareket hızı", B_SPEED_MINUS, B_SPEED_PLUS, b);
-        row(L"Açılışta güncelleme denetle", B_SET_AUTOUPD, onOff(g_autoUpdate));
-        // Doku kaynağı
-        std::wstring src;
-        if (g_dl.phase == DownloadState::RUNNING) src = L"İndiriliyor...";
-        else if (g_res.isOpen()) src = L"Minecraft " + widen(g_res.versionName());
-        else src = L"Yok (renkli mod)";
-        drawText(x, y2 + (rowH - g_fontHeights[0]) / 2, L"Doku kaynağı: " + src, 0xD8DEE8);
-        y2 += rowH;
-        int hw = (labelW + valW - L / 2) / 2;
-        uiButton(B_SET_JAR, x, y2, hw, rowH - 6, L"Minecraft .jar seç...");
-        uiButton(B_SET_DOWNLOAD, x + hw + L / 2, y2, hw, rowH - 6, L"Mojang'dan indir");
-        y2 += rowH + L / 2;
-        uiButton(B_BACK, x, y2, L * 10, bh, L"< Geri", BS_GHOST);
-
-        // Sağ tarafta kısayol özeti
-        int rx = x + labelW + valW + L * 2;
-        if (rx + L * 14 < px + totalW + L) {
-            static const wchar_t* keys[] = {
-                L"Kısayollar", L"", L"V  -  FPS modu (fare + WASD)", L"Esc  -  menü / FPS'ten çık", L"Ctrl+O  -  dosya aç",
-                L"T  -  doku aç/kapa", L"M  -  malzeme listesi", L"L  -  tek katman", L"PgUp/PgDn  -  katman",
-                L"F  -  kamerayı sığdır", L"F2  -  ekran görüntüsü", L"F11  -  tam ekran"};
-            for (int i = 0; i < 12; i++) drawText(rx, top - L - 2 + i * L, keys[i], i == 0 ? 0xE8E8E8 : 0x9AA4B4, i == 0 ? 1 : 0);
-        }
+        for (int i = 0; i < 6; i++)
+            for (int c = 0; c < 4; c++) p[i][c] = C[c * 4 + 3] + (i & 1 ? -1.f : 1.f) * C[c * 4 + i / 2];
     }
-}
-
-static void drawToast() {
-    if (!g_toast.empty() && GetTickCount64() < g_toastUntil) {
-        int L = g_lineH;
-        int tw = textWidth(g_toast, 1);
-        int tx = (g_w - tw) / 2;
-        fillRect(tx - 14, 14, tw + 28, L + 12, 0x1E7A3C, 0.9f);
-        drawText(tx, 20, g_toast, 0xFFFFFF, 1);
+    bool box(const float lo[3], const float hi[3]) const {
+        for (auto& q : p)
+            if (q[0] * (q[0] > 0 ? hi[0] : lo[0]) + q[1] * (q[1] > 0 ? hi[1] : lo[1]) + q[2] * (q[2] > 0 ? hi[2] : lo[2]) + q[3] < 0)
+                return false;
+        return true;
     }
-}
+};
 
-static void drawOverlay() {
-    glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0, g_w, g_h, 0, -1, 1);
+static void renderScene(const Doc& d, const Camera& cam, bool fps, int vx, int vy, int vw, int vh, bool grid) {
+    glDisable(GL_SCISSOR_TEST);
+    glViewport(vx, vy, vw, vh);
+    glDepthMask(GL_TRUE);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glMatrixMode(GL_PROJECTION); glLoadIdentity();
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
-    glDisable(GL_DEPTH_TEST);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    int pad = 10, L = g_lineH;
-    g_buttons.clear();
+    glDisable(GL_DEPTH_TEST); glDisable(GL_TEXTURE_2D); glDisable(GL_BLEND);
+    glBegin(GL_QUADS);
+    auto c3 = [](uint32_t c) { glColor3ub(c >> 16 & 255, c >> 8 & 255, c & 255); };
+    c3(T->viewBottom); glVertex2f(-1, -1); glVertex2f(1, -1);
+    c3(T->viewTop); glVertex2f(1, 1); glVertex2f(-1, 1);
+    glEnd();
 
-    if (g_menu) {
-        drawMenu();
-        drawToast();
-        glDisable(GL_BLEND);
-        return;
-    }
-
-    if (g_fps) {
-        // Nişangah
-        int cx = g_w / 2, cy = g_h / 2, s = 8;
-        glLineWidth(2.0f);
-        glColor4ub(255, 255, 255, 200);
-        glBegin(GL_LINES);
-        glVertex2i(cx - s, cy); glVertex2i(cx + s + 1, cy);
-        glVertex2i(cx, cy - s); glVertex2i(cx, cy + s + 1);
-        glEnd();
-        glLineWidth(1.0f);
-    }
-
-    // Güncelleme bildirimi (sağ üst, tıklanabilir)
-    int uph = g_upd.phase;
-    if (!g_fps && (uph == UpdateState::AVAILABLE || uph == UpdateState::DOWNLOADING || uph == UpdateState::READY)) {
-        std::wstring lbl = uph == UpdateState::AVAILABLE ? L"Yeni sürüm hazır - " + updateButtonLabel() : updateButtonLabel();
-        int bw = textWidth(lbl, 1) + L * 2;
-        int bx = g_showMaterials ? (g_w - bw) / 2 : g_w - bw - pad;
-        uiButton(B_UPD_BANNER, bx, pad, bw, L + 12, lbl, BS_ACCENT);
-    }
-
-    if (!g_hasModel) {
-        std::vector<std::wstring> lines = {
-            L"YukasuBuildLooker",
-            L"Bir şematik dosyasını pencereye sürükleyip bırak",
-            L"veya Ctrl+O ile aç",
-            L"",
-            L"Desteklenen: .schem  .litematic  .bp (Axiom)  .schematic  .nbt"};
-        int bw = 0;
-        for (auto& s : lines) bw = std::max(bw, textWidth(s, true));
-        int bh = (int)lines.size() * L + 2 * pad;
-        int bx = (g_w - bw) / 2 - 20, by = (g_h - bh) / 2;
-        fillRect(bx, by, bw + 40, bh + 10, 0x000000, 0.45f);
-        for (size_t i = 0; i < lines.size(); i++) {
-            int tw = textWidth(lines[i], i == 0);
-            drawText((g_w - tw) / 2, by + pad + (int)i * L, lines[i], i == 0 ? 0xFFC34A : 0xE8E8E8, i == 0);
-        }
-    } else {
-        std::vector<std::pair<std::wstring, uint32_t>> info;
-        info.push_back({g_fileName, 0xFFC34A});
-        info.push_back({widen(g_model.format), 0xBFD7FF});
-        if (!g_model.name.empty()) info.push_back({L"Ad: " + widen(g_model.name), 0xE8E8E8});
-        if (!g_model.author.empty()) info.push_back({L"Yapan: " + widen(g_model.author), 0xE8E8E8});
-        info.push_back({L"Boyut: " + std::to_wstring(g_model.sx) + L" x " + std::to_wstring(g_model.sy) + L" x " +
-                            std::to_wstring(g_model.sz) + L"  (G x Y x U)", 0xE8E8E8});
-        info.push_back({L"Blok sayısı: " + fmtNum(g_model.blockCount) + L"   Çeşit: " + std::to_wstring(g_materials.size()), 0xE8E8E8});
-        std::wstring layer;
-        if (g_singleLayer) layer = L"Katman: sadece Y=" + std::to_wstring(g_sliceMax) + L" / " + std::to_wstring(g_model.sy - 1);
-        else if (g_sliceMax < g_model.sy - 1) layer = L"Katman: 0 - " + std::to_wstring(g_sliceMax) + L" / " + std::to_wstring(g_model.sy - 1);
-        else layer = L"Katman: tümü";
-        info.push_back({layer, g_sliceMax < g_model.sy - 1 || g_singleLayer ? 0x7FD8FF : 0xE8E8E8});
-        if (g_dl.phase == DownloadState::RUNNING) {
-            double got = g_dl.got / 1048576.0, tot = g_dl.total / 1048576.0;
-            wchar_t b[128];
-            if (tot > 0) swprintf(b, 128, L"Doku: indiriliyor %.1f / %.1f MB", got, tot);
-            else swprintf(b, 128, L"Doku: indirme başlıyor...");
-            info.push_back({b, 0x7FD8FF});
-        } else if (!g_res.isOpen()) info.push_back({L"Doku: yok (T ile indir)", 0xFF9A7A});
-        else if (!g_textures) info.push_back({L"Doku: kapalı (T)", 0x9AA4B4});
-        else info.push_back({L"Doku: Minecraft " + widen(g_res.versionName()), 0x9FE29F});
-        uint64_t faces = ((uint64_t)g_meshOpaque.count + g_meshTrans.count) / 4;
-        info.push_back({L"Yüz: " + fmtNum(faces) + L"   Mesh: " + std::to_wstring((int)g_lastMeshMs) + L" ms (cpu " +
-                            std::to_wstring((int)g_lastCpuMs) + L")", 0x9AA4B4});
-        int bw = 0;
-        for (auto& s : info) bw = std::max(bw, textWidth(s.first, true));
-        fillRect(pad, pad, bw + 2 * pad, (int)info.size() * L + pad, 0x000000, 0.45f);
-        for (size_t i = 0; i < info.size(); i++) drawText(2 * pad, pad + pad / 2 + (int)i * L, info[i].first, info[i].second, i == 0);
-    }
-
-    if (g_fps) {
-        wchar_t b[200];
-        swprintf(b, 200, L"FPS modu   Fare: bak   WASD: yürü   Space/Shift: yukarı/aşağı   Ctrl: hızlı   Tekerlek: hız (%.0f)   V/Esc: çık",
-                 g_fpsSpeed);
-        int bw = textWidth(b) + 2 * pad;
-        fillRect((g_w - bw) / 2, g_h - L - 2 * pad, bw, L + pad, 0x000000, 0.45f);
-        drawText((g_w - bw) / 2 + pad, g_h - L - pad - pad / 2 + 2, b, 0xD0D6E0);
-    } else if (g_showHelp) {
-        std::vector<std::wstring> help = {
-            L"Sol tık sürükle: döndür    Sağ/orta tık sürükle: kaydır    Tekerlek: yakınlaş",
-            L"WASD: hareket   Space/Shift: yukarı/aşağı   Ctrl: hızlı   V: FPS modu (fare ile bak)",
-            L"PgUp/PgDn veya Yukarı/Aşağı ok: katman   L: tek katman   Home: tüm katmanlar",
-            L"F: kamerayı sığdır   G: ızgara   M: malzeme listesi   B: arka plan   T: doku aç/kapa   Ctrl+J: jar seç",
-            L"Esc: menü   Ctrl+O: dosya aç   F2: ekran görüntüsü   F11: tam ekran   H: yardımı gizle"};
-        int bw = 0;
-        for (auto& s : help) bw = std::max(bw, textWidth(s));
-        int bh = (int)help.size() * L + pad;
-        int by = g_h - bh - pad;
-        fillRect(pad, by, bw + 2 * pad, bh, 0x000000, 0.45f);
-        for (size_t i = 0; i < help.size(); i++) drawText(2 * pad, by + pad / 2 + (int)i * L, help[i], 0xD0D6E0);
-    } else {
-        drawText(pad, g_h - L - pad, L"H: yardım   Esc: menü", g_darkBg ? 0x8890A0 : 0x404650);
-    }
-
-    if (g_showMaterials && g_hasModel) {
-        int pw = std::max(300, textWidth(L"minecraft:polished_blackstone_brick_stairs") + 30);
-        int px = g_w - pw - pad, py = pad;
-        int ph = g_h - 2 * pad;
-        fillRect(px, py, pw, ph, 0x000000, 0.55f);
-        drawText(px + pad, py + pad / 2, L"Malzeme listesi (" + std::to_wstring(g_materials.size()) + L" çeşit)", 0xFFC34A, true);
-        int rows = std::max(1, (ph - L - pad) / L);
-        int maxScroll = std::max(0, (int)g_materials.size() - rows);
-        g_matScroll = std::max(0, std::min(g_matScroll, maxScroll));
-        for (int i = 0; i < rows && g_matScroll + i < (int)g_materials.size(); i++) {
-            const Material& mt = g_materials[(size_t)(g_matScroll + i)];
-            int ry = py + pad / 2 + (i + 1) * L;
-            fillRect(px + pad, ry + 3, L - 8, L - 8, mt.color, 1.0f);
-            uint64_t st = mt.count / 64, rem = mt.count % 64;
-            std::wstring cnt = fmtNum(mt.count);
-            if (st) cnt += L"  (" + fmtNum(st) + L"x64" + (rem ? L" + " + std::to_wstring(rem) : L"") + L")";
-            int cw = textWidth(cnt);
-            drawText(px + pad + L, ry, widen(mt.name), 0xE8E8E8);
-            drawText(px + pw - pad - cw, ry, cnt, 0x9FE29F);
-        }
-        if (maxScroll > 0)
-            drawText(px + pad, py + ph - L, L"Tekerlek ile kaydır (" + std::to_wstring(g_matScroll + 1) + L"/" +
-                                                 std::to_wstring(maxScroll + 1) + L")", 0x9AA4B4);
-    }
-
-    drawToast();
-    glDisable(GL_BLEND);
-}
-
-static void render() {
-    glViewport(0, 0, g_w, g_h);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    drawBackground();
-
+    const DocData& dd = *d.data;
+    const Model& m = dd.model;
+    float maxDim = (float)std::max(m.sx, std::max(m.sy, m.sz));
+    float nearZ = fps ? 0.05f : std::max(0.05f, cam.dist * 0.01f);
+    float farZ = fps ? maxDim * 4.f + 300.f : cam.dist * 4.f + maxDim * 4.f + 100.f;
     glMatrixMode(GL_PROJECTION);
-    glLoadIdentity();
-    float maxDim = g_hasModel ? (float)std::max(g_model.sx, std::max(g_model.sy, g_model.sz)) : 50.f;
-    float nearZ = g_fps ? 0.05f : std::max(0.05f, g_dist * 0.01f);
-    float farZ = g_fps ? maxDim * 4.f + 300.f : g_dist * 4.f + maxDim * 4.f + 100.f;
-    gluPerspective(g_fps ? 70.f : FOV, (double)g_w / std::max(1, g_h), nearZ, farZ);
+    gluPerspective(fps ? 70.f : FOV, (double)vw / vh, nearZ, farZ);
     glMatrixMode(GL_MODELVIEW);
-    glLoadIdentity();
     float eye[3], right[3], up[3], fwd[3];
-    cameraVectors(eye, right, up, fwd);
-    gluLookAt(eye[0], eye[1], eye[2], eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2], 0, 1, 0);
+    cameraVectors(cam, fps, eye, right, up, fwd);
+    gluLookAt(eye[0], eye[1], eye[2], eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2], up[0], up[1], up[2]);
+    Frustum fr;
+    fr.fromGl();
 
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LEQUAL);
-    auto beginMesh = [] {
+    // Görünen parçalar: opaklar yakından uzağa (gizli pikseller boyanmasın), saydamlar uzaktan yakına
+    struct Vis { float dist; const Chunk* c; };
+    static std::vector<Vis> vis;
+    vis.clear();
+    for (int cy = 0, i = 0; cy < dd.ncy; cy++) {
+        SliceKey want = desiredKey(d, cy);
+        for (int cz = 0; cz < dd.ncz; cz++)
+            for (int cx = 0; cx < dd.ncx; cx++, i++) {
+                const Chunk& c = d.chunks[(size_t)i];
+                if (want.empty() || (!c.opaque.count && !c.trans.count)) continue;
+                float lo[3] = {cx * (float)CHUNK - 1, cy * (float)CHUNK - 1, cz * (float)CHUNK - 1};
+                float hi[3] = {lo[0] + CHUNK + 2, lo[1] + CHUNK + 2, lo[2] + CHUNK + 2};
+                if (!fr.box(lo, hi)) continue;
+                float dx = lo[0] + CHUNK / 2 - eye[0], dy = lo[1] + CHUNK / 2 - eye[1], dz = lo[2] + CHUNK / 2 - eye[2];
+                vis.push_back({dx * dx + dy * dy + dz * dz, &c});
+            }
+    }
+    std::sort(vis.begin(), vis.end(), [](const Vis& a, const Vis& b) { return a.dist < b.dist; });
+    g_drawnChunks = (int)vis.size();
+
+    auto begin = [] {
         glEnable(GL_TEXTURE_2D);
         glBindTexture(GL_TEXTURE_2D, g_atlasTex);
+        if (glMaxAniso() > 1.f) glTexParameterf(GL_TEXTURE_2D, 0x84FE, std::min((float)g_q.aniso, glMaxAniso()));
         glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        glMatrixMode(GL_TEXTURE); glLoadIdentity();
+        glScalef(1.f / (Resources::ATLAS * UV_SCALE), 1.f / (Resources::ATLAS * UV_SCALE), 1.f);
+        glMatrixMode(GL_MODELVIEW);
         glEnableClientState(GL_VERTEX_ARRAY);
         glEnableClientState(GL_TEXTURE_COORD_ARRAY);
         glEnableClientState(GL_COLOR_ARRAY);
         glEnable(GL_ALPHA_TEST);
     };
-    auto endMesh = [] {
+    auto end = [] {
         glDisable(GL_ALPHA_TEST);
         glDisableClientState(GL_COLOR_ARRAY);
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         glDisableClientState(GL_VERTEX_ARRAY);
         glDisable(GL_TEXTURE_2D);
+        glMatrixMode(GL_TEXTURE); glLoadIdentity();
+        glMatrixMode(GL_MODELVIEW);
     };
-    beginMesh();
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    begin();
     glAlphaFunc(GL_GREATER, 0.35f);
-    g_meshOpaque.draw();
-    endMesh();
-
-    if (g_showGrid) {
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        drawGridAndBounds();
-        glDisable(GL_BLEND);
-    }
-
-    if (g_meshTrans.count) {
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glDepthMask(GL_FALSE);
-        beginMesh();
-        glAlphaFunc(GL_GREATER, 0.01f);
-        g_meshTrans.draw();
-        endMesh();
-        glDepthMask(GL_TRUE);
-        glDisable(GL_BLEND);
-    }
-
-    drawOverlay();
+    for (const Vis& v : vis) v.c->opaque.draw();
+    end();
+    glEnable(GL_BLEND);
+    if (grid) drawGridAndBounds(d);
+    glDepthMask(GL_FALSE);
+    begin();
+    glAlphaFunc(GL_GREATER, 0.01f);
+    for (auto it = vis.rbegin(); it != vis.rend(); ++it) it->c->trans.draw();
+    end();
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
 }
 
-static void present() {
-    render();
-    SwapBuffers(g_hdc);
+// Son açılanlar için küçük önizleme: yapı ilk kez tamamen hazır olunca bir kare çizilip saklanır
+static void captureThumb(Doc& d) {
+    d.thumbDone = true;
+    if (!g_persist || !glHasFbo()) return;
+    SceneTarget t;
+    if (!t.ensure(THUMB_W * 2, THUMB_H * 2, 4)) return;
+    t.bind();
+    Doc view;  // varsayılan açıdan, tüm katmanlarla
+    view.data = d.data;
+    fitCamera(view);
+    view.cam.dist *= 0.95f;
+    renderScene(d, view.cam, false, 0, 0, t.w, t.h, false);
+    t.resolve();
+    std::vector<uint8_t> big;
+    t.readRgb(big);
+    t.release();
+    std::string s((size_t)THUMB_W * THUMB_H * 3, 0);
+    for (int y = 0; y < THUMB_H; y++)
+        for (int x = 0; x < THUMB_W * 3; x++) {
+            size_t a = ((size_t)y * 2 * THUMB_W * 2) * 3 + (size_t)(x / 3) * 6 + x % 3, b = a + THUMB_W * 6;
+            s[((size_t)y * THUMB_W) * 3 + x] = (char)((big[a] + big[a + 3] + big[b] + big[b + 3]) / 4);
+        }
+    writeAll(thumbPath(d.path), s);
+    for (auto& r : g_recent) if (_wcsicmp(r.path.c_str(), d.path.c_str()) == 0) dropThumb(r);
 }
 
-// ---------------------------------------------------------------- Yükleme
-static void uploadAtlas() {
-    if (!g_res.atlasDirty() && g_atlasTex) return;
-    if (!g_atlasTex) glGenTextures(1, &g_atlasTex);
-    glBindTexture(GL_TEXTURE_2D, g_atlasTex);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    for (int l = 0; l < Resources::LEVELS; l++)
-        glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA8, Resources::ATLAS >> l, Resources::ATLAS >> l, 0, GL_RGBA, GL_UNSIGNED_BYTE,
-                     g_res.atlasLevel(l).data());
-    glTexParameteri(GL_TEXTURE_2D, 0x813C /*BASE_LEVEL*/, 0);
-    glTexParameteri(GL_TEXTURE_2D, 0x813D /*MAX_LEVEL*/, Resources::LEVELS - 1);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F /*CLAMP_TO_EDGE*/);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
-    if (g_maxAniso > 1.f) glTexParameterf(GL_TEXTURE_2D, 0x84FE, std::min(8.f, g_maxAniso));
-    g_res.clearDirty();
+// ---------------------------------------------------------------- Arayüz parçaları
+enum { IC_HOME = 0xE80F, IC_GEAR = 0xE713, IC_OPEN = 0xE8E5, IC_CLOSE = 0xE8BB, IC_ADD = 0xE710, IC_SYNC = 0xE895,
+       IC_KEYS = 0xE765, IC_FOLDER = 0xE8B7, IC_DOWNLOAD = 0xE896, IC_PICTURE = 0xE8B9, IC_ERROR = 0xE783, IC_MINUS = 0xE738 };
+static std::wstring icon(int c) { return std::wstring(1, (wchar_t)c); }
+
+static void setClip(int x, int y, int w, int h) { g_clip = {x, y, x + w, y + h}; uiClip(x, y, w, h); }
+static void noClip() { g_clip = {0, 0, g_w, g_h}; uiNoClip(); }
+
+static bool hot(int x, int y, int w, int h) {
+    POINT p{g_mouseX, g_mouseY};
+    return !g_fps && !g_dragL && !g_dragR && p.x >= x && p.x < x + w && p.y >= y && p.y < y + h && PtInRect(&g_clip, p);
+}
+// Üzerine gelince yumuşak geçiş (0..1)
+static float hoverAnim(int id, bool on) {
+    float target = on ? 1.f : 0.f;
+    auto ins = g_hover.emplace(id, target);
+    float& v = ins.first->second;
+    float step = g_dt * 9.f;
+    if (fabsf(v - target) <= step) v = target;
+    else { v += v < target ? step : -step; g_animating = true; }
+    return v;
+}
+static void addHit(int x, int y, int w, int h, int id) {
+    int x1 = std::max<int>(x, g_clip.left), y1 = std::max<int>(y, g_clip.top);
+    int x2 = std::min<int>(x + w, g_clip.right), y2 = std::min<int>(y + h, g_clip.bottom);
+    if (x2 > x1 && y2 > y1) g_hits.push_back({x1, y1, x2 - x1, y2 - y1, id});
 }
 
-// Palet girişlerinin geometrisini (dokulu veya renkli) yeniden üretir
-static void buildModels() {
-    bool tex = g_textures && g_res.isOpen();
-    g_models.clear();
-    g_opaque.clear();
-    g_solidFaces.clear();
-    g_fullFaces.clear();
-    for (size_t i = 0; i < g_model.palette.size(); i++) {
-        BlockModel bm = g_res.build(g_model.palette[i], g_info[i], tex);
-        g_solidFaces.push_back(bm.solidFaces);
-        g_fullFaces.push_back(bm.fullFaces);
-        g_opaque.push_back(bm.solidFaces == 0x3F ? 1 : 0);
-        g_models.push_back(std::move(bm));
+enum BtnStyle { BS_NORMAL, BS_PRIMARY, BS_SUCCESS, BS_GHOST };
+static int buttonW(const std::wstring& label, int ic = 0) { return textWidth(label, F_BOLD) + px(32) + (ic ? px(24) : 0); }
+static void button(int id, int x, int y, int w, int h, const std::wstring& label, int style = BS_NORMAL, int ic = 0) {
+    float hv = hoverAnim(id, hot(x, y, w, h));
+    uint32_t fg = T->text;
+    if (style == BS_PRIMARY) { fillRound(x, y, w, h, px(8), mix(T->accent, T->accentHi, hv)); fg = T->onAccent; }
+    else if (style == BS_SUCCESS) { fillRound(x, y, w, h, px(8), mix(T->success, 0xFFFFFF, hv * 0.14f)); fg = 0xFFFFFF; }
+    else if (style == BS_GHOST) { if (hv > 0) fillRound(x, y, w, h, px(8), T->hover, hv); fg = mix(T->dim, T->text, hv); }
+    else { fillRound(x, y, w, h, px(8), mix(T->card, T->hover, hv)); strokeRound(x, y, w, h, px(8), T->border); }
+    int cw = textWidth(label, F_BOLD) + (ic ? px(24) : 0), tx = x + (w - cw) / 2;
+    if (ic) { drawText(tx, y + (h - fontHeight(F_ICON)) / 2, icon(ic), fg, F_ICON); tx += px(24); }
+    drawText(tx, y + (h - fontHeight(F_BOLD)) / 2, label, fg, F_BOLD);
+    addHit(x, y, w, h, id);
+}
+static void iconButton(int id, int x, int y, int s, int ic, int font = F_ICON) {
+    float hv = hoverAnim(id, hot(x, y, s, s));
+    if (hv > 0) fillRound(x, y, s, s, px(6), mix(T->hover, T->faint, 0.25f), hv);
+    drawTextC(x, y, s, s, icon(ic), mix(T->dim, T->text, hv), font);
+    addHit(x, y, s, s, id);
+}
+static void toggle(int id, int right, int cy, bool on) {
+    int w = px(42), h = px(24), x = right - w, y = cy - h / 2;
+    float t = hoverAnim(id + 500000, on);
+    fillRound(x, y, w, h, h / 2.f, mix(mix(T->border, T->faint, 0.35f), T->accent, t));
+    float r = h - px(6);
+    fillRound(x + px(3) + t * (w - h), y + px(3), r, r, r / 2, 0xFFFFFF);
+    addHit(x, y, w, h, id);
+}
+// Yan yana seçenekler; sel = -1 ise hiçbiri seçili değil
+static void segmented(int baseId, int right, int cy, const std::vector<std::wstring>& opts, int sel) {
+    int h = px(32), w = px(6);
+    std::vector<int> ws;
+    for (auto& o : opts) { ws.push_back(std::max(px(52), textWidth(o, F_BOLD) + px(24))); w += ws.back(); }
+    int x = right - w, y = cy - h / 2;
+    fillRound(x, y, w, h, px(8), T->bg);
+    strokeRound(x, y, w, h, px(8), T->border);
+    int cx = x + px(3);
+    for (size_t i = 0; i < opts.size(); i++) {
+        int id = baseId + (int)i;
+        float hv = hoverAnim(id, hot(cx, y, ws[i], h));
+        bool on = (int)i == sel;
+        if (on) fillRound(cx, y + px(3), ws[i], h - px(6), px(6), T->accent);
+        else if (hv > 0) fillRound(cx, y + px(3), ws[i], h - px(6), px(6), T->hover, hv);
+        drawTextC(cx, y, ws[i], h, opts[i], on ? T->onAccent : mix(T->dim, T->text, hv), F_BOLD);
+        addHit(cx, y, ws[i], h, id);
+        cx += ws[i];
     }
-    g_opaque[0] = 0; g_solidFaces[0] = 0; g_fullFaces[0] = 0;
-    uploadAtlas();
+}
+static void stepper(int idMinus, int idPlus, int right, int cy, const std::wstring& val) {
+    int h = px(32), w = px(160), x = right - w, y = cy - h / 2;
+    fillRound(x, y, w, h, px(8), T->bg);
+    strokeRound(x, y, w, h, px(8), T->border);
+    iconButton(idMinus, x + px(2), y + px(2), h - px(4), IC_MINUS, F_ICON_S);
+    iconButton(idPlus, x + w - h + px(2), y + px(2), h - px(4), IC_ADD, F_ICON_S);
+    drawTextC(x, y, w, h, val, T->text, F_BOLD);
+}
+static int keyChip(int x, int y, const std::wstring& k) {
+    int w = textWidth(k, F_SMALL) + px(12), h = fontHeight(F_SMALL) + px(4);
+    fillRound(x, y, w, h, px(4), T->hover);
+    strokeRound(x, y, w, h, px(4), T->border);
+    drawText(x + px(6), y + px(2), k, T->text, F_SMALL);
+    return w;
+}
+static void cardBox(int x, int y, int w, int h) {
+    fillRound(x, y, w, h, px(12), T->card);
+    strokeRound(x, y, w, h, px(12), T->border);
+}
+static void glass(int x, int y, int w, int h) {
+    fillRound(x, y, w, h, px(10), T->glass, T->glassA);
+    strokeRound(x, y, w, h, px(10), T->border, 0.8f);
+}
+static void drawLogo(float cx, float cy, float s) {  // izometrik küçük blok
+    float dx = s * 0.866f, h = s * 0.5f;
+    auto quad = [](uint32_t c, float ax, float ay, float bx, float by, float ex, float ey, float fx, float fy) {
+        glColor3ub(c >> 16 & 255, c >> 8 & 255, c & 255);
+        glBegin(GL_QUADS); glVertex2f(ax, ay); glVertex2f(bx, by); glVertex2f(ex, ey); glVertex2f(fx, fy); glEnd();
+    };
+    quad(0x5FBF6E, cx, cy - s, cx + dx, cy - h, cx, cy, cx - dx, cy - h);
+    quad(0xA9744A, cx - dx, cy - h, cx, cy, cx, cy + s, cx - dx, cy + h);
+    quad(0x835635, cx, cy, cx + dx, cy - h, cx + dx, cy + h, cx, cy + s);
 }
 
-static void buildPaletteInfo() {
-    g_info.clear();
-    g_cullGroup.clear();
-    std::unordered_map<std::string, int> groups;
-    for (const std::string& s : g_model.palette) {
-        BlockInfo bi = makeBlockInfo(s);
-        auto it = groups.find(bi.baseName);
-        int gid;
-        if (it == groups.end()) { gid = (int)groups.size(); groups.emplace(bi.baseName, gid); }
-        else gid = it->second;
-        g_cullGroup.push_back(gid);
-        g_info.push_back(std::move(bi));
+static std::wstring updateLabel() {
+    std::string latest;
+    { std::lock_guard<std::mutex> lk(g_upd.mtx); latest = g_upd.latest; }
+    wchar_t b[96];
+    switch (g_upd.phase.load()) {
+    case UpdateState::CHECKING: return L"Denetleniyor…";
+    case UpdateState::UPTODATE: return L"Yeniden denetle";
+    case UpdateState::AVAILABLE: return L"v" + widen(latest) + L" sürümüne güncelle";
+    case UpdateState::DOWNLOADING:
+        swprintf(b, 96, L"İndiriliyor %.1f / %.1f MB", g_upd.got / 1048576.0, g_upd.total / 1048576.0);
+        return b;
+    case UpdateState::READY: return L"Yeniden başlatılıyor…";
+    case UpdateState::FAILED: return L"Tekrar dene";
+    default: return L"Güncelleme denetle";
     }
-    buildModels();
+}
 
-    // Malzeme listesi (özellikler olmadan ada göre)
-    std::vector<uint64_t> perId(g_model.palette.size(), 0);
-    for (uint16_t v : g_model.cells) perId[v]++;
-    std::unordered_map<std::string, size_t> byName;
-    g_materials.clear();
-    for (size_t i = 1; i < perId.size(); i++) {
-        if (!perId[i]) continue;
-        const std::string& n = g_info[i].baseName;
-        auto it = byName.find(n);
-        if (it == byName.end()) {
-            byName.emplace(n, g_materials.size());
-            g_materials.push_back({n, perId[i], g_models[i].fromJar ? g_models[i].avgColor : g_info[i].color});
-        } else {
-            g_materials[it->second].count += perId[i];
+// ---------------------------------------------------------------- Sekme çubuğu
+static void drawTabs() {
+    int H = tabBarH();
+    fillRect(0, 0, g_w, H, T->side);
+    int pad = px(6), th = H - 2 * pad;
+    int x = pad;
+    auto tabBg = [&](int id, int tx, int tw, bool on) {
+        float hv = hoverAnim(id, hot(tx, pad, tw, th));
+        if (on) { fillRound(tx, pad, tw, th, px(8), T->dark ? T->hover : T->card); strokeRound(tx, pad, tw, th, px(8), T->border); }
+        else if (hv > 0) fillRound(tx, pad, tw, th, px(8), T->hover, hv * 0.7f);
+        addHit(tx, pad, tw, th, id);
+        return hv;
+    };
+    bool home = g_active < 0;
+    int hw = px(36) + textWidth(L"Ana Sayfa", F_BOLD) + px(14);
+    float hv = tabBg(B_HOME, x, hw, home);
+    uint32_t fg = home ? T->text : mix(T->dim, T->text, hv);
+    drawText(x + px(12), pad + (th - fontHeight(F_ICON)) / 2, icon(IC_HOME), home ? T->accent : fg, F_ICON);
+    drawText(x + px(36), pad + (th - fontHeight(F_BOLD)) / 2, L"Ana Sayfa", fg, F_BOLD);
+    x += hw + px(6);
+
+    int gear = g_w - pad - th;
+    int n = (int)g_docs.size();
+    int avail = std::max(0, gear - px(8) - x - th - px(4));
+    int tw = n ? std::max(px(110), std::min(px(220), avail / n)) : 0;
+    int total = n * tw, shown = std::min(total, avail);
+    if (g_tabReveal && g_active >= 0) {  // etkin sekmeyi görünür alana kaydır
+        g_tabScroll = std::max(g_tabScroll, (float)((g_active + 1) * tw - shown));
+        g_tabScroll = std::min(g_tabScroll, (float)(g_active * tw));
+    }
+    g_tabReveal = false;
+    g_tabScroll = std::max(0.f, std::min(g_tabScroll, (float)std::max(0, total - shown)));
+    if (shown > 0) {
+        setClip(x, 0, shown, H);
+        for (int i = 0; i < n; i++) {
+            Doc& d = *g_docs[(size_t)i];
+            int tx = x + i * tw - (int)g_tabScroll, w = tw - px(4);
+            if (tx + w < x || tx > x + shown) continue;
+            bool on = i == g_active, over = hot(tx, pad, w, th);
+            float h2 = tabBg(B_TAB0 + i, tx, w, on);
+            int iy = pad + th / 2;
+            if (d.state == Doc::WAITING || (on && d.pending && !d.everComplete)) {
+                drawSpinner(tx + px(16), iy, px(6), g_time * 7.f, T->accent, g_scale * 2.f);
+                g_animating = true;
+            } else fillRound(tx + px(12), iy - px(4), px(8), px(8), px(3), d.state == Doc::FAILED ? T->danger : formatColor(d.path));
+            drawText(tx + px(28), pad + (th - fontHeight(F_BODY)) / 2, ellipsize(d.title, w - px(60)),
+                     on ? T->text : mix(T->dim, T->text, h2), F_BODY);
+            if (on || over) iconButton(B_TABX0 + i, tx + w - px(27), iy - px(11), px(22), IC_CLOSE, F_ICON_S);
+        }
+        noClip();
+    }
+    iconButton(B_NEWTAB, x + shown + px(2), pad, th, IC_ADD, F_ICON_S);
+    iconButton(B_GEAR, gear, pad, th, IC_GEAR);
+    fillRect(0, H - 1, g_w, 1, T->border);
+}
+
+// ---------------------------------------------------------------- Bildirimler (sağ altta üst üste)
+static void drawNotices(int right) {
+    int y = g_h - px(16);
+    auto card = [&](int ic, uint32_t color, const std::wstring& title, const std::wstring& text, int id, const std::wstring& label,
+                    int dismissId, float progress) {
+        int w = px(340), h = px(id ? 112 : 74), x = right - w;
+        y -= h;
+        cardBox(x, y, w, h);
+        addHit(x, y, w, h, B_NONE);  // arkadaki öğeye tıklanmasın
+        drawTextC(x + px(8), y + px(9), px(30), px(26), icon(ic), color, F_ICON);
+        drawText(x + px(42), y + px(12), title, T->text, F_BOLD);
+        drawText(x + px(42), y + px(34), ellipsize(text, w - px(54), F_SMALL), T->dim, F_SMALL);
+        if (dismissId) iconButton(dismissId, x + w - px(32), y + px(8), px(24), IC_CLOSE, F_ICON_S);
+        if (progress >= 0) {
+            fillRound(x + px(42), y + px(57), w - px(58), px(4), px(2), T->border);
+            if (progress > 0.01f) fillRound(x + px(42), y + px(57), (w - px(58)) * std::min(1.f, progress), px(4), px(2), color);
+        }
+        if (id) button(id, x + px(42), y + px(64), buttonW(label), px(34), label, id == B_UPDATE ? BS_SUCCESS : BS_PRIMARY);
+        y -= px(10);
+    };
+    int up = g_upd.phase;
+    if (up == UpdateState::AVAILABLE) card(IC_SYNC, T->success, L"Yeni sürüm hazır", L"Tek tıkla kurulur, açık sekmelerin geri gelir.", B_UPDATE, updateLabel(), 0, -1);
+    else if (up == UpdateState::DOWNLOADING || up == UpdateState::READY)
+        card(IC_SYNC, T->success, L"Güncelleniyor", updateLabel(), 0, L"", 0, g_upd.total ? (float)g_upd.got / (float)g_upd.total : 0.f);
+    if (g_dl.phase == DownloadState::RUNNING) {
+        wchar_t b[96];
+        swprintf(b, 96, L"%.1f / %.1f MB", g_dl.got / 1048576.0, g_dl.total / 1048576.0);
+        card(IC_DOWNLOAD, T->accent, L"Dokular indiriliyor", b, 0, L"", 0, g_dl.total ? (float)g_dl.got / (float)g_dl.total : 0.f);
+    } else if (g_resTried && !g_resOpen && !g_hideTexNotice)
+        card(IC_PICTURE, T->warn, L"Doku bulunamadı", L"Mojang'dan indirilebilir (yaklaşık 40 MB, tek sefer).", B_TEX_DOWNLOAD,
+             L"Dokuları indir", B_TEX_DISMISS, -1);
+}
+
+// ---------------------------------------------------------------- Home sekmesi
+static void drawRecent(int x, int& y, int w) {
+    drawText(x, y, L"Son açılanlar", T->text, F_H2);
+    if (!g_recent.empty()) {
+        int bw = textWidth(L"Temizle", F_BOLD) + px(24);
+        button(B_RECENT_CLEAR, x + w - bw, y - px(4), bw, px(30), L"Temizle", BS_GHOST);
+    }
+    y += px(38);
+    if (g_recent.empty()) {
+        int h = px(220);
+        cardBox(x, y, w, h);
+        drawTextC(x, y + px(46), w, px(50), icon(IC_FOLDER), T->faint, F_ICON_L);
+        drawTextC(x, y + px(112), w, px(24), L"Henüz şematik açmadın", T->text, F_BOLD);
+        drawTextC(x, y + px(138), w, px(24), L"Açtığın dosyalar önizlemeleriyle burada görünecek.", T->dim, F_BODY);
+        y += h;
+        return;
+    }
+    int gap = px(16), cols = std::max(1, (w + gap) / (px(230) + gap));
+    int cw = (w - gap * (cols - 1)) / cols, ih = cw * 9 / 16, ch = ih + px(62);
+    for (int i = 0; i < (int)g_recent.size(); i++) {
+        Recent& r = g_recent[(size_t)i];
+        int cx = x + i % cols * (cw + gap), cy = y + i / cols * (ch + gap);
+        if (cy > g_h || cy + ch < 0) continue;
+        bool over = hot(cx, cy, cw, ch);
+        float hv = hoverAnim(B_RECENT0 + i, over);
+        fillRound(cx, cy, cw, ch, px(12), mix(T->card, T->hover, hv));
+        ensureThumb(r);
+        uint32_t fc = formatColor(r.path);
+        if (r.thumb) drawImage(r.thumb, cx + px(6), cy + px(6), cw - px(12), ih - px(6), r.exists ? 0.9f + 0.1f * hv : 0.35f);
+        else {
+            fillRound(cx + px(6), cy + px(6), cw - px(12), ih - px(6), px(8), mix(T->bg, fc, 0.16f));
+            drawTextC(cx, cy + px(3), cw, ih, icon(IC_PICTURE), mix(T->faint, fc, 0.5f), F_ICON_L);
+        }
+        strokeRound(cx, cy, cw, ch, px(12), mix(T->border, T->faint, hv));
+        std::wstring ext = extOf(r.path);
+        int bw = textWidth(ext, F_SMALL) + px(14), bh = fontHeight(F_SMALL) + px(4);
+        fillRound(cx + px(12), cy + px(12), bw, bh, px(5), fc);
+        drawText(cx + px(19), cy + px(14), ext, 0xFFFFFF, F_SMALL);
+        drawText(cx + px(12), cy + ih + px(10), ellipsize(fileNameOf(r.path), cw - px(24), F_BOLD), r.exists ? T->text : T->faint, F_BOLD);
+        drawText(cx + px(12), cy + ih + px(33), r.exists ? ellipsizeLeft(dirOf(r.path), cw - px(24), F_SMALL) : std::wstring(L"Dosya bulunamadı"),
+                 r.exists ? T->faint : T->danger, F_SMALL);
+        addHit(cx, cy, cw, ch, B_RECENT0 + i);
+        if (over) {
+            int s = px(26), bx = cx + cw - s - px(12), by = cy + px(12);
+            fillRound(bx, by, s, s, px(6), T->card, 0.92f);
+            iconButton(B_RECENTX0 + i, bx, by, s, IC_CLOSE, F_ICON_S);
         }
     }
-    std::sort(g_materials.begin(), g_materials.end(), [](const Material& a, const Material& b) {
-        return a.count != b.count ? a.count > b.count : a.name < b.name;
-    });
+    y += ((int)g_recent.size() + cols - 1) / cols * (ch + gap);
 }
 
-// ---------------------------------------------------------------- Ayarlar ve son açılanlar
-static std::wstring settingsPath() {
-    std::wstring d = appDataDir();
-    return d.empty() ? L"" : d + L"\\settings.ini";
+struct Rows {  // ayar kartı: satırları çerçeve içinde alt alta dizer
+    int x, y, w, rowH, left;
+    void begin(const std::wstring& title, int n) {
+        drawText(x, y, title, T->text, F_H2);
+        y += px(34);
+        cardBox(x, y, w, n * rowH);
+        left = n;
+    }
+    int row(const std::wstring& label, const std::wstring& desc) {  // satırın orta çizgisini döner
+        int cy = y + rowH / 2;
+        drawText(x + px(18), cy - px(19), label, T->text, F_BOLD);
+        drawText(x + px(18), cy + px(1), desc, T->dim, F_SMALL);
+        y += rowH;
+        if (--left) fillRect(x + px(18), y, w - px(36), 1, T->border, 0.7f);
+        else y += px(28);
+        return cy;
+    }
+};
+
+static int optIndex(const std::vector<int>& v, int x) {
+    for (size_t i = 0; i < v.size(); i++) if (v[i] == x) return (int)i;
+    return -1;
+}
+static const std::vector<int> MSAA_OPTS = {0, 2, 4, 8}, ANISO_OPTS = {1, 4, 8, 16}, SCALE_OPTS = {50, 75, 100, 150};
+
+static void drawSettings(int x, int& y, int w) {
+    Rows r{x, y, w, px(62), 0};
+    int right = x + w - px(18);
+    wchar_t b[64];
+
+    r.begin(L"Kalite", 5);
+    int preset = -1;
+    for (int i = 0; i < 4; i++)
+        if (!memcmp(&PRESETS[i], &g_q, sizeof(Quality))) preset = i;
+    segmented(B_PRESET0, right, r.row(L"Genel kalite", preset < 0 ? L"Özel: aşağıdaki ayarlar elle değiştirildi" : L"Aşağıdaki ayarların hepsini birden değiştirir"),
+              {PRESET_NAMES[0], PRESET_NAMES[1], PRESET_NAMES[2], PRESET_NAMES[3]}, preset);
+    segmented(B_MSAA0, right, r.row(L"Kenar yumuşatma", L"Blok kenarlarındaki tırtıkları giderir"), {L"Kapalı", L"2x", L"4x", L"8x"}, optIndex(MSAA_OPTS, g_q.msaa));
+    segmented(B_ANISO0, right, r.row(L"Doku netliği", L"Uzaktaki ve yatık yüzeylerin netliği"), {L"Kapalı", L"4x", L"8x", L"16x"}, optIndex(ANISO_OPTS, g_q.aniso));
+    segmented(B_SCALE0, right, r.row(L"Çözünürlük", L"Düşük değer hızlandırır, %150 daha keskin gösterir"), {L"%50", L"%75", L"%100", L"%150"}, optIndex(SCALE_OPTS, g_q.scale));
+    toggle(B_SET_AO, right, r.row(L"Köşe gölgeleri", L"Blokların birleştiği yerleri hafifçe karartır"), g_q.ao != 0);
+
+    r.begin(L"Görünüm", 3);
+    segmented(B_THEME0, right, r.row(L"Tema", L"Arayüz ve arka plan renkleri"), {THEMES[0].name, THEMES[1].name, THEMES[2].name}, g_theme);
+    toggle(B_SET_GRID, right, r.row(L"Izgara ve sınır kutusu", L"Yapının zemini ve dış sınırları"), g_showGrid);
+    toggle(B_SET_HELP, right, r.row(L"Kısayol ipuçları", L"Görüntüleyicinin altında gösterilir"), g_showHelp);
+
+    r.begin(L"Dokular", 2);
+    toggle(B_SET_TEX, right, r.row(L"Minecraft dokuları", L"Kapalıyken bloklar düz renkle çizilir"), g_loader.textures);
+    int cy = r.row(L"Doku kaynağı", g_resOpen ? L"Minecraft " + g_resVersionName : g_resTried ? L"Bulunamadı" : L"Aranıyor…");
+    int bw = buttonW(L"İndir"), jw = buttonW(L".jar seç");
+    button(B_SET_DOWNLOAD, right - bw, cy - px(16), bw, px(32), L"İndir");
+    button(B_SET_JAR, right - bw - px(8) - jw, cy - px(16), jw, px(32), L".jar seç");
+
+    r.begin(L"FPS modu", 2);
+    swprintf(b, 64, L"%.1f", g_mouseSens);
+    stepper(B_SENS_MINUS, B_SENS_PLUS, right, r.row(L"Fare hassasiyeti", L"Etrafa bakma hızı"), b);
+    swprintf(b, 64, L"%.0f blok/sn", g_fpsSpeed);
+    stepper(B_SPEED_MINUS, B_SPEED_PLUS, right, r.row(L"Hareket hızı", L"FPS modunda tekerlekle de değişir"), b);
+
+    r.begin(L"Program", 3);
+    toggle(B_ASSOC, right, r.row(L"Şematik dosyalarını bununla aç", L"Çift tıklanan şematikler yeni sekmede açılır"), g_assoc);
+    toggle(B_SET_AUTOUPD, right, r.row(L"Açılışta güncelleme denetle", L"GitHub'daki son sürüme bakar"), g_autoUpdate);
+    cy = r.row(L"Sürüm " APP_VERSION_W, g_upd.phase == UpdateState::UPTODATE ? L"Program güncel" : L"github.com/" APP_REPO_W);
+    std::wstring ul = updateLabel();
+    int uw = buttonW(ul);
+    button(B_UPDATE, right - uw, cy - px(16), uw, px(32), ul, g_upd.phase == UpdateState::AVAILABLE ? BS_SUCCESS : BS_NORMAL);
+    y = r.y;
 }
 
-static void loadSettings() {
-    std::wstring p = settingsPath();
-    if (p.empty()) return;
-    auto geti = [&](const wchar_t* k, int def) { return (int)GetPrivateProfileIntW(L"ayarlar", k, def, p.c_str()); };
-    auto getf = [&](const wchar_t* k, float def) {
-        wchar_t b[64];
-        GetPrivateProfileStringW(L"ayarlar", k, L"", b, 64, p.c_str());
-        return b[0] ? (float)_wtof(b) : def;
-    };
-    g_textures = geti(L"dokular", 1) != 0;
-    g_darkBg = geti(L"koyu_arka_plan", 1) != 0;
-    g_showGrid = geti(L"izgara", 1) != 0;
-    g_showHelp = geti(L"yardim", 1) != 0;
-    g_autoUpdate = geti(L"guncelleme_denetle", 1) != 0;
-    g_mouseSens = std::max(0.1f, std::min(5.f, getf(L"fare_hassasiyeti", 1.0f)));
-    g_fpsSpeed = std::max(1.f, std::min(200.f, getf(L"fps_hiz", 10.f)));
+static void drawKeysPage(int x, int& y, int w) {
+    struct K { const wchar_t *k, *d; };
+    static const std::vector<std::pair<const wchar_t*, std::vector<K>>> GROUPS = {
+        {L"Sekmeler", {{L"Ctrl+O", L"Şematik aç"}, {L"Ctrl+Tab", L"Sonraki sekme"}, {L"Ctrl+Shift+Tab", L"Önceki sekme"},
+                       {L"Ctrl+F4 / orta tık", L"Sekmeyi kapat"}, {L"Esc", L"Ana Sayfa ile yapı arasında geç"}, {L"F5", L"Dosyayı yeniden yükle"}}},
+        {L"Kamera", {{L"Sol tık sürükle", L"Döndür"}, {L"Sağ tık sürükle", L"Kaydır"}, {L"Tekerlek", L"Yakınlaş"}, {L"W A S D", L"Hareket"},
+                     {L"Space / Shift", L"Yukarı / aşağı"}, {L"Ctrl", L"Hızlı hareket"}, {L"F", L"Yapıyı ekrana sığdır"}, {L"V", L"FPS modu"}}},
+        {L"Katmanlar", {{L"PgUp / PgDn", L"Bir katman yukarı / aşağı"}, {L"Ctrl+PgUp / PgDn", L"On katman"}, {L"L", L"Sadece tek katman"},
+                        {L"Home", L"Tüm katmanlar"}, {L"End", L"En alt katman"}}},
+        {L"Görünüm", {{L"M", L"Malzeme listesi"}, {L"T", L"Dokuları aç / kapat"}, {L"Ctrl+J", L"Doku .jar dosyası seç"}, {L"G", L"Izgara"},
+                      {L"B", L"Temayı değiştir"}, {L"H", L"İpuçlarını gizle"}, {L"F2", L"Ekran görüntüsü"}, {L"F11", L"Tam ekran"}}}};
+    int cols = w > px(700) ? 2 : 1, gap = px(16), cw = (w - gap * (cols - 1)) / cols, rh = px(34);
+    int colY[2] = {y, y};
+    for (auto& g : GROUPS) {
+        int c = cols == 2 && colY[1] < colY[0] ? 1 : 0;
+        int cx = x + c * (cw + gap), cy = colY[c], h = px(50) + (int)g.second.size() * rh + px(8);
+        cardBox(cx, cy, cw, h);
+        drawText(cx + px(18), cy + px(14), g.first, T->text, F_H2);
+        int ry = cy + px(50);
+        for (auto& k : g.second) {
+            drawText(cx + px(18), ry + (rh - fontHeight(F_BODY)) / 2, k.d, T->dim);
+            int kw = textWidth(k.k, F_SMALL) + px(12);
+            keyChip(cx + cw - px(18) - kw, ry + (rh - fontHeight(F_SMALL) - px(4)) / 2, k.k);
+            ry += rh;
+        }
+        colY[c] += h + gap;
+    }
+    y = std::max(colY[0], colY[1]);
 }
 
-static void saveSettings() {
-    std::wstring p = settingsPath();
-    if (p.empty()) return;
-    auto puti = [&](const wchar_t* k, int v) { WritePrivateProfileStringW(L"ayarlar", k, std::to_wstring(v).c_str(), p.c_str()); };
-    auto putf = [&](const wchar_t* k, float v) {
-        wchar_t b[64];
-        swprintf(b, 64, L"%.2f", v);
-        WritePrivateProfileStringW(L"ayarlar", k, b, p.c_str());
-    };
-    puti(L"dokular", g_textures);
-    puti(L"koyu_arka_plan", g_darkBg);
-    puti(L"izgara", g_showGrid);
-    puti(L"yardim", g_showHelp);
-    puti(L"guncelleme_denetle", g_autoUpdate);
-    putf(L"fare_hassasiyeti", g_mouseSens);
-    putf(L"fps_hiz", g_fpsSpeed);
+static void drawHome() {
+    int top = tabBarH();
+    fillRect(0, top, g_w, g_h - top, T->bg);
+    bool narrow = g_w < px(960);
+    int sw = narrow ? px(64) : px(224);
+    fillRect(0, top, sw, g_h - top, T->side);
+    fillRect(sw - 1, top, 1, g_h - top, T->border);
+    int y = top + px(22);
+    drawLogo(narrow ? sw / 2.f : px(34), y + px(14), px(13));
+    if (!narrow) drawText(px(58), y + px(14) - fontHeight(F_BOLD) / 2, L"YukasuBuildLooker", T->text, F_BOLD);
+    y += px(52);
+    static const struct { int ic; const wchar_t* s; } NAV[3] = {{IC_FOLDER, L"Şematikler"}, {IC_GEAR, L"Ayarlar"}, {IC_KEYS, L"Kısayollar"}};
+    for (int i = 0; i < 3; i++) {
+        int bx = px(12), bw = sw - px(24), bh = px(40);
+        bool on = g_page == i;
+        float hv = hoverAnim(B_NAV0 + i, hot(bx, y, bw, bh));
+        if (on) fillRound(bx, y, bw, bh, px(8), T->dark ? T->hover : T->card);
+        else if (hv > 0) fillRound(bx, y, bw, bh, px(8), T->hover, hv * 0.6f);
+        if (on) fillRound(bx, y + px(11), px(3), bh - px(22), px(1.5f), T->accent);
+        uint32_t fg = on ? T->text : mix(T->dim, T->text, hv);
+        if (narrow) drawTextC(bx, y, bw, bh, icon(NAV[i].ic), fg, F_ICON);
+        else {
+            drawText(bx + px(14), y + (bh - fontHeight(F_ICON)) / 2, icon(NAV[i].ic), fg, F_ICON);
+            drawText(bx + px(42), y + (bh - fontHeight(F_BOLD)) / 2, NAV[i].s, fg, F_BOLD);
+        }
+        addHit(bx, y, bw, bh, B_NAV0 + i);
+        y += bh + px(4);
+    }
+    drawText(narrow ? px(14) : px(24), g_h - px(34), L"v" APP_VERSION_W, T->faint, F_SMALL);
+
+    // İçerik (kaydırılabilir)
+    int vw = g_w - sw, vh = g_h - top;
+    g_scroll = std::max(0.f, std::min(g_scroll, (float)std::max(0, g_contentH - vh)));
+    setClip(sw, top, vw, vh);
+    int m = narrow ? px(24) : px(40);
+    int w = std::min(vw - 2 * m, px(g_page == PAGE_HOME ? 1240 : 820)), x = sw + m;
+    int y0 = top + px(34) - (int)g_scroll;
+    y = y0;
+    drawText(x, y, NAV[g_page].s, T->text, F_H1);
+    if (g_page == PAGE_HOME) {
+        int bw = buttonW(L"Şematik aç", IC_OPEN) + px(8);
+        button(B_OPEN, x + w - bw, y, bw, px(42), L"Şematik aç", BS_PRIMARY, IC_OPEN);
+        y += px(44);
+        drawText(x, y, ellipsize(L"Dosyaları pencereye bırakabilirsin: .schem  .litematic  .bp  .schematic  .nbt", w - bw - px(20)), T->dim);
+        y += px(50);
+        drawRecent(x, y, w);
+    } else {
+        y += px(58);
+        if (g_page == PAGE_SETTINGS) drawSettings(x, y, w);
+        else drawKeysPage(x, y, w);
+    }
+    g_contentH = y - y0 + px(60);
+    if (g_contentH > vh) {
+        float bh = std::max((float)px(40), (float)vh * vh / g_contentH), by = top + g_scroll * (vh - bh) / (g_contentH - vh);
+        fillRound(g_w - px(9), by + px(3), px(5), bh - px(6), px(2.5f), T->faint, 0.5f);
+    }
+    noClip();
 }
 
-static std::wstring recentPath() {
-    std::wstring d = appDataDir();
-    return d.empty() ? L"" : d + L"\\recent.txt";
-}
+// ---------------------------------------------------------------- Görüntüleyici paneli
+static int materialsW() { return std::min(g_w / 2, px(380)); }
 
-static void loadRecent() {
-    g_recent.clear();
-    std::wstring p = recentPath();
-    FILE* f = p.empty() ? nullptr : _wfopen(p.c_str(), L"rb");
-    if (!f) return;
-    std::string all;
-    char buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) all.append(buf, n);
-    fclose(f);
-    size_t s = 0;
-    while (s < all.size() && g_recent.size() < 10) {
-        size_t e = all.find('\n', s);
-        if (e == std::string::npos) e = all.size();
-        std::string line = all.substr(s, e - s);
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-        if (!line.empty()) g_recent.push_back(widen(line));
-        s = e + 1;
+struct Hint { const wchar_t* k; std::wstring t; };
+static int hintW(const Hint& h) { return textWidth(h.k, F_SMALL) + px(34) + textWidth(h.t, F_SMALL); }
+static void hintBar(const std::vector<Hint>& hs, int maxW, bool center) {
+    int w = px(14);
+    size_t n = 0;
+    while (n < hs.size() && w + hintW(hs[n]) <= maxW) w += hintW(hs[n++]);
+    if (!n) return;
+    int h = px(34), x = center ? (g_w - w) / 2 : px(12), y = g_h - h - px(12);
+    glass(x, y, w, h);
+    x += px(14);
+    for (size_t i = 0; i < n; i++) {
+        int cw = keyChip(x, y + (h - fontHeight(F_SMALL) - px(4)) / 2, hs[i].k);
+        drawText(x + cw + px(6), y + (h - fontHeight(F_SMALL)) / 2, hs[i].t, T->dim, F_SMALL);
+        x += hintW(hs[i]);
     }
 }
 
-static void saveRecent() {
-    std::wstring p = recentPath();
-    FILE* f = p.empty() ? nullptr : _wfopen(p.c_str(), L"wb");
-    if (!f) return;
-    for (const std::wstring& r : g_recent) {
-        int n = WideCharToMultiByte(CP_UTF8, 0, r.c_str(), (int)r.size(), nullptr, 0, nullptr, nullptr);
-        std::string s((size_t)n, 0);
-        WideCharToMultiByte(CP_UTF8, 0, r.c_str(), (int)r.size(), &s[0], n, nullptr, nullptr);
-        s += "\n";
-        fwrite(s.data(), 1, s.size(), f);
+static void drawViewer(Doc& d) {
+    int top = tabBarH(), pad = px(12);
+    if (d.state != Doc::READY) {
+        fillRect(0, top, g_w, g_h - top, T->bg);
+        int cy = top + (g_h - top) / 2;
+        std::wstring title = ellipsize(d.title, g_w - px(80));
+        if (d.state == Doc::WAITING) {
+            drawSpinner(g_w / 2.f, cy - px(30), px(18), g_time * 6.f, T->accent, px(3));
+            g_animating = true;
+            drawTextC(0, cy + px(6), g_w, px(26), L"Yükleniyor", T->text, F_H2);
+            drawTextC(0, cy + px(34), g_w, px(22), title, T->dim);
+        } else {
+            drawTextC(0, cy - px(96), g_w, px(50), icon(IC_ERROR), T->danger, F_ICON_L);
+            drawTextC(0, cy - px(32), g_w, px(26), L"Şematik yüklenemedi", T->text, F_H2);
+            drawTextC(0, cy - px(4), g_w, px(22), title, T->dim);
+            drawTextC(0, cy + px(20), g_w, px(22), ellipsize(widen(d.error), g_w - px(80)), T->dim);
+            int bw = px(150), bx = g_w / 2 - bw - px(5);
+            button(B_RETRY, bx, cy + px(60), bw, px(38), L"Tekrar dene", BS_PRIMARY);
+            button(B_CLOSE_CURRENT, bx + bw + px(10), cy + px(60), bw, px(38), L"Sekmeyi kapat");
+        }
+        return;
     }
-    fclose(f);
+    const Model& m = d.data->model;
+    if (g_fps) {
+        float cx = g_w / 2.f, cy = g_h / 2.f;
+        fillRect(cx - px(8), cy - 1, px(16), 2, 0xFFFFFF, 0.8f);
+        fillRect(cx - 1, cy - px(8), 2, px(16), 0xFFFFFF, 0.8f);
+        wchar_t b[64];
+        swprintf(b, 64, L"hız (%.0f blok/sn)", g_fpsSpeed);
+        if (g_showHelp) hintBar({{L"W A S D", L"yürü"}, {L"Space / Shift", L"yukarı / aşağı"}, {L"Ctrl", L"hızlı"}, {L"Tekerlek", b}, {L"V", L"çık"}}, g_w, true);
+        return;
+    }
+
+    // Bilgi kartı
+    std::vector<std::pair<std::wstring, std::wstring>> rows;
+    if (!m.name.empty()) rows.push_back({L"Ad", widen(m.name)});
+    if (!m.author.empty()) rows.push_back({L"Yapan", widen(m.author)});
+    std::wstring sy = std::to_wstring(m.sy);
+    rows.push_back({L"Boyut", std::to_wstring(m.sx) + L" × " + sy + L" × " + std::to_wstring(m.sz)});
+    rows.push_back({L"Blok", fmtNum(m.blockCount) + L"  (" + std::to_wstring(d.materials.size()) + L" çeşit)"});
+    bool sliced = d.single || d.sliceMax < m.sy - 1;
+    std::wstring layer = std::to_wstring(d.sliceMax + 1) + L" / " + sy;
+    rows.push_back({L"Katman", d.single ? L"sadece " + layer : sliced ? L"1 - " + layer : std::wstring(L"tümü")});
+    rows.push_back({L"Doku", !g_loader.textures ? std::wstring(L"kapalı") : g_resOpen ? L"Minecraft " + g_resVersionName : std::wstring(L"yok")});
+    int w = px(256), rh = px(22), lab = px(64), x = pad, y = top + pad;
+    glass(x, y, w, px(62) + (int)rows.size() * rh);
+    drawText(x + px(14), y + px(9), ellipsize(d.title, w - px(28), F_BOLD), T->text, F_BOLD);
+    drawText(x + px(14), y + px(29), ellipsize(widen(m.format), w - px(28), F_SMALL), T->faint, F_SMALL);
+    for (size_t i = 0; i < rows.size(); i++) {
+        int ry = y + px(52) + (int)i * rh;
+        drawText(x + px(14), ry, rows[i].first, T->faint, F_BODY);
+        bool hi = sliced && rows[i].first == L"Katman";
+        drawText(x + px(14) + lab, ry, ellipsize(rows[i].second, w - px(28) - lab), hi ? T->accentHi : T->text, F_BODY);
+    }
+
+    // Parça yükleme ilerlemesi
+    if (d.pending && !d.everComplete && d.usedChunks) {
+        int done = d.usedChunks - d.pending;
+        fillRect(0, top, g_w * (float)done / d.usedChunks, px(3), T->accent);
+        std::wstring s = L"Parçalar yükleniyor  " + std::to_wstring(done) + L" / " + std::to_wstring(d.usedChunks);
+        int sw = textWidth(s, F_SMALL) + px(28);
+        glass((g_w - sw) / 2, top + pad, sw, px(30));
+        drawTextC((g_w - sw) / 2, top + pad, sw, px(30), s, T->dim, F_SMALL);
+        g_animating = true;
+    }
+
+    if (g_showHelp)
+        hintBar({{L"Sol tık", L"döndür"}, {L"Sağ tık", L"kaydır"}, {L"W A S D", L"hareket"}, {L"V", L"FPS modu"}, {L"PgUp / PgDn", L"katman"},
+                 {L"L", L"tek katman"}, {L"M", L"malzemeler"}, {L"F", L"sığdır"}, {L"H", L"gizle"}},
+                g_w - 2 * pad - (g_showMaterials ? materialsW() + pad : 0), false);
+
+    if (g_showMaterials) {
+        int pw = materialsW(), mx = g_w - pw - pad, my = top + pad, ph = g_h - top - 2 * pad, r2 = px(28);
+        glass(mx, my, pw, ph);
+        drawText(mx + px(16), my + px(12), L"Malzemeler", T->text, F_H2);
+        std::wstring cnt = std::to_wstring(d.materials.size()) + L" çeşit";
+        drawText(mx + pw - px(16) - textWidth(cnt, F_SMALL), my + px(17), cnt, T->dim, F_SMALL);
+        int vis = std::max(1, (ph - px(58)) / r2), maxS = std::max(0, (int)d.materials.size() - vis);
+        d.matScroll = std::max(0, std::min(d.matScroll, maxS));
+        for (int i = 0; i < vis && d.matScroll + i < (int)d.materials.size(); i++) {
+            const Material& mt = d.materials[(size_t)(d.matScroll + i)];
+            int ry = my + px(48) + i * r2;
+            fillRound(mx + px(16), ry + px(6), px(16), px(16), px(4), mt.color);
+            strokeRound(mx + px(16), ry + px(6), px(16), px(16), px(4), T->border);
+            uint64_t st = mt.count / 64, rem = mt.count % 64;
+            std::wstring c = fmtNum(mt.count), s;
+            if (st) s = fmtNum(st) + L"×64" + (rem ? L" + " + std::to_wstring(rem) : L"");
+            int cw = textWidth(c, F_BOLD), sw = s.empty() ? 0 : textWidth(s, F_SMALL) + px(10);
+            drawText(mx + pw - px(16) - cw, ry + px(4), c, T->text, F_BOLD);
+            if (sw) drawText(mx + pw - px(16) - cw - sw, ry + px(6), s, T->faint, F_SMALL);
+            drawText(mx + px(42), ry + px(4), ellipsize(widen(mt.name), pw - px(66) - cw - sw), T->text);
+        }
+        if (maxS) {
+            float th = (float)(ph - px(60)), bh = std::max((float)px(30), th * vis / d.materials.size());
+            fillRound(mx + pw - px(8), my + px(48) + (th - bh) * d.matScroll / maxS, px(4), bh, px(2), T->faint, 0.6f);
+        }
+    }
 }
 
-static void addRecent(const std::wstring& path) {
-    wchar_t full[MAX_PATH * 4];
-    DWORD n = GetFullPathNameW(path.c_str(), (DWORD)(sizeof(full) / sizeof(full[0])), full, nullptr);
-    std::wstring p = n ? std::wstring(full, n) : path;
-    g_recent.erase(std::remove_if(g_recent.begin(), g_recent.end(),
-                                  [&](const std::wstring& r) { return _wcsicmp(r.c_str(), p.c_str()) == 0; }),
-                   g_recent.end());
-    g_recent.insert(g_recent.begin(), p);
-    if (g_recent.size() > 10) g_recent.resize(10);
-    saveRecent();
+static void drawToast() {
+    if (g_toast.empty() || GetTickCount64() >= g_toastUntil) return;
+    std::wstring s = ellipsize(g_toast, g_w - px(80), F_BOLD);
+    int w = textWidth(s, F_BOLD) + px(46), h = px(40), x = (g_w - w) / 2, y = g_h - h - px(60);
+    fillRound(x, y, w, h, px(10), T->card);
+    strokeRound(x, y, w, h, px(10), T->border);
+    fillRound(x + px(14), y + h / 2 - px(4), px(8), px(8), px(4), g_toastBad ? T->danger : T->success);
+    drawText(x + px(30), y + (h - fontHeight(F_BOLD)) / 2, s, T->text, F_BOLD);
 }
 
-// ---------------------------------------------------------------- FPS modu
-static void exitFps() {
-    if (!g_fps) return;
-    float eye[3], right[3], up[3], fwd[3];
-    cameraVectors(eye, right, up, fwd);
-    g_fps = false;
-    // Yörünge kamerasını bakılan noktaya taşı (aynı görüş korunur)
-    g_dist = std::max(4.f, std::min(g_dist, 40.f));
-    g_tx = eye[0] + fwd[0] * g_dist;
-    g_ty = eye[1] + fwd[1] * g_dist;
-    g_tz = eye[2] + fwd[2] * g_dist;
-    ClipCursor(nullptr);
-    while (ShowCursor(TRUE) < 0) {}
-    g_dirty = true;
+static void present(bool swap = true) {
+    auto t0 = std::chrono::steady_clock::now();
+    g_animating = false;
+    Doc* d = activeDoc();
+    bool scene = d && d->state == Doc::READY;
+    if (scene) {
+        if (!d->pending && d->everComplete && !d->thumbDone) captureThumb(*d);
+        int vh = viewH();
+        float s = g_q.scale / 100.f;
+        int sw = std::max(1, (int)(g_w * s)), sh = std::max(1, (int)(vh * s));
+        bool same = g_target.fbo && g_target.w == sw && g_target.h == sh;
+        GLuint before = g_target.fbo;
+        if (g_target.ensure(sw, sh, g_q.msaa)) {
+            if (g_sceneDirty || !same || before != g_target.fbo) {
+                g_target.bind();
+                renderScene(*d, d->cam, g_fps, 0, 0, sw, sh, g_showGrid);
+                g_target.resolve();
+            }
+            glDisable(GL_SCISSOR_TEST);
+            g_target.blitTo(0, 0, g_w, vh);
+        } else renderScene(*d, d->cam, g_fps, 0, 0, g_w, vh, g_showGrid);
+        g_sceneDirty = false;
+    }
+    uiBegin(g_w, g_h);
+    noClip();
+    g_hits.clear();
+    if (d) drawViewer(*d);
+    else drawHome();
+    if (!g_fps) {
+        drawTabs();
+        drawNotices(g_w - px(16) - (scene && g_showMaterials ? materialsW() + px(12) : 0));
+    }
+    drawToast();
+    g_drawMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (swap) SwapBuffers(g_hdc);
 }
 
-static void enterFps() {
-    if (!g_hasModel || g_fps || g_menu) return;
-    float eye[3], right[3], up[3], fwd[3];
-    cameraVectors(eye, right, up, fwd);
-    g_ex = eye[0]; g_ey = eye[1]; g_ez = eye[2];
-    g_fps = true;
-    g_dragL = g_dragR = false;
-    ReleaseCapture();
-    g_rawDx = g_rawDy = 0;
-    // İmleci gizle ve pencerenin ortasına kilitle
-    RECT rc;
-    GetClientRect(g_hwnd, &rc);
-    POINT c{(rc.right - rc.left) / 2, (rc.bottom - rc.top) / 2};
-    ClientToScreen(g_hwnd, &c);
-    SetCursorPos(c.x, c.y);
-    RECT clip{c.x - 1, c.y - 1, c.x + 1, c.y + 1};
-    ClipCursor(&clip);
-    while (ShowCursor(FALSE) >= 0) {}
-    g_dirty = true;
+// ---------------------------------------------------------------- Sekmeler
+static void updateTitle() {
+    Doc* d = activeDoc();
+    SetWindowTextW(g_hwnd, d ? (d->title + L" - YukasuBuildLooker").c_str() : L"YukasuBuildLooker");
 }
 
-static void loadFile(const std::wstring& path) {
-    size_t sl = path.find_last_of(L"\\/");
-    std::wstring fname = sl == std::wstring::npos ? path : path.substr(sl + 1);
+static void activate(int idx) {
     exitFps();
-    toast(L"Yükleniyor: " + fname);
-    present();
-    SetCursor(LoadCursor(nullptr, IDC_WAIT));
-    try {
-        Model m = loadModelFile(path);
-        g_model = std::move(m);
-        g_hasModel = true;
-        g_path = path;
-        g_fileName = fname;
-        buildPaletteInfo();
-        g_singleLayer = false;
-        g_sliceMin = 0;
-        g_sliceMax = g_model.sy - 1;
-        g_matScroll = 0;
-        fitCamera();
-        rebuildMesh();
-        SetWindowTextW(g_hwnd, (L"YukasuBuildLooker - " + fname).c_str());
-        g_toast.clear();
-        addRecent(path);
-        g_menu = false;
-        g_menuPage = PAGE_MAIN;
-        if (g_model.blockCount == 0) toast(L"Uyarı: yapıda hiç blok yok (tamamen hava)");
-    } catch (const std::bad_alloc&) {
-        g_toast.clear();
-        MessageBoxW(g_hwnd, L"Bellek yetersiz: yapı çok büyük.", L"YukasuBuildLooker - Hata", MB_OK | MB_ICONERROR);
-    } catch (const std::exception& e) {
-        g_toast.clear();
-        std::wstring msg = L"Dosya yüklenemedi:\n" + fname + L"\n\n" + widen(e.what());
-        MessageBoxW(g_hwnd, msg.c_str(), L"YukasuBuildLooker - Hata", MB_OK | MB_ICONERROR);
+    g_dragL = g_dragR = false;
+    idx = std::max(-1, std::min((int)g_docs.size() - 1, idx));
+    if (idx != g_active) cancelMeshQueue();  // artık görünmeyen sekmenin parçaları bekleyebilir
+    g_active = idx;
+    g_tabReveal = true;
+    if (Doc* d = activeDoc()) {
+        g_lastDocId = d->id;
+        g_loader.prioritize(d->id);
+    } else {
+        for (auto& r : g_recent) r.exists = fileExists(r.path);
+        g_assoc = false;
+        wchar_t b[128] = L"";
+        DWORD sz = sizeof(b);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Classes\\.schem", nullptr, RRF_RT_REG_SZ, nullptr, b, &sz) == ERROR_SUCCESS)
+            g_assoc = wcscmp(b, L"YukasuBuildLooker.schematic") == 0;
     }
-    SetCursor(LoadCursor(nullptr, IDC_ARROW));
+    updateTitle();
+    sceneChanged();
+}
+
+static void closeTab(int i) {
+    if (i < 0 || i >= (int)g_docs.size()) return;
+    exitFps();
+    Doc& d = *g_docs[(size_t)i];
+    g_loader.cancelDoc(d.id);
+    if (i == g_active) cancelMeshQueue();
+    releaseMeshes(d);
+    g_docs.erase(g_docs.begin() + i);
+    int next = g_active;
+    if (i < g_active) next--;
+    else if (i == g_active) next = std::min(i, (int)g_docs.size() - 1);  // sağdaki, yoksa soldaki, yoksa Ana Sayfa
+    g_active = -2;
+    activate(next);
+}
+
+static void queueLoad(Doc& d) {
+    d.error.clear();
+    d.mtime = fileTime(d.path);
+    d.openedAt = std::chrono::steady_clock::now();
+    d.firstMs = d.totalMs = 0;
+    d.everComplete = false;
+    LoadJob j;
+    j.type = LoadJob::LOAD_FILE; j.docId = d.id; j.path = d.path;
+    g_loader.push(std::move(j));
     g_dirty = true;
 }
 
-// ---------------------------------------------------------------- Doku kaynağı (Minecraft .jar)
-static std::wstring configPath() {
-    wchar_t appdata[MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
-    if (!n || n >= MAX_PATH) return L"";
-    std::wstring dir = std::wstring(appdata) + L"\\YukasuBuildLooker";
-    CreateDirectoryW(dir.c_str(), nullptr);
-    return dir + L"\\jar.txt";
+static void openPaths(const std::vector<std::wstring>& paths) {
+    int first = -2;
+    for (const std::wstring& raw : paths) {
+        if (raw.empty()) continue;
+        std::wstring p = fullPath(raw);
+        int at = -1;
+        for (int i = 0; i < (int)g_docs.size(); i++)
+            if (_wcsicmp(g_docs[(size_t)i]->path.c_str(), p.c_str()) == 0) at = i;
+        if (at >= 0) {  // zaten açık: o sekmeye geç, dosya değiştiyse tazele
+            Doc& d = *g_docs[(size_t)at];
+            FILETIME t = fileTime(p);
+            if (d.state != Doc::WAITING && CompareFileTime(&t, &d.mtime) != 0) queueLoad(d);
+        } else {
+            auto d = std::make_unique<Doc>();
+            d->id = g_nextId++;
+            d->path = p;
+            d->title = fileNameOf(p);
+            queueLoad(*d);
+            g_docs.push_back(std::move(d));
+            at = (int)g_docs.size() - 1;
+        }
+        if (first == -2) first = at;
+    }
+    if (first != -2) activate(first);
 }
 
-static std::wstring readConfigJar() {
-    std::wstring p = configPath();
-    FILE* f = p.empty() ? nullptr : _wfopen(p.c_str(), L"rb");
-    if (!f) return L"";
-    char buf[4096];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    std::string s(buf, n);
-    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
-    return widen(s);
+static void dropTexturedMeshes() {  // atlas sıfırlandı: eski doku koordinatları geçersiz
+    for (auto& d : g_docs)
+        if (d->set && d->set->textured) { releaseMeshes(*d); d->epoch++; d->pending = d->usedChunks; }
+    sceneChanged();
 }
 
-static void writeConfigJar(const std::wstring& jar) {
-    std::wstring p = configPath();
-    FILE* f = p.empty() ? nullptr : _wfopen(p.c_str(), L"wb");
-    if (!f) return;
-    int n = WideCharToMultiByte(CP_UTF8, 0, jar.c_str(), (int)jar.size(), nullptr, 0, nullptr, nullptr);
-    std::string s((size_t)n, 0);
-    WideCharToMultiByte(CP_UTF8, 0, jar.c_str(), (int)jar.size(), &s[0], n, nullptr, nullptr);
-    fwrite(s.data(), 1, s.size(), f);
-    fclose(f);
-}
-
-static void initTextures() {
-    std::wstring jar = readConfigJar();
-    if (!jar.empty() && g_res.open(jar)) return;
-    jar = findMinecraftJar();
-    if (!jar.empty() && g_res.open(jar)) return;
-    jar = findDownloadedJar();
-    if (!jar.empty()) g_res.open(jar);
-}
-
-static std::wstring noDownloadFlag() {
-    std::wstring d = appDataDir();
-    return d.empty() ? L"" : d + L"\\no_download.txt";
-}
-
-static void beginDownload() {
-    startTextureDownload(g_hwnd, WM_DOWNLOAD_DONE, &g_dl);
-    SetTimer(g_hwnd, 2, 150, nullptr);
-    g_dirty = true;
-}
-
-// Dokular yoksa Mojang'dan indirmeyi teklif eder
-static void offerDownload(bool force) {
-    if (g_res.isOpen() || g_dl.phase == DownloadState::RUNNING) return;
-    std::wstring flag = noDownloadFlag();
-    if (!force && !flag.empty() && GetFileAttributesW(flag.c_str()) != INVALID_FILE_ATTRIBUTES) return;
-    int r = MessageBoxW(g_hwnd,
-        L"Blokları oyundaki gibi dokulu görmek için Minecraft'ın doku dosyaları gerekiyor.\n\n"
-        L"Bilgisayarında Minecraft bulunamadı. Dokular Mojang'ın resmi sunucusundan şimdi indirilsin mi? (yaklaşık 40 MB, sadece bir kez)\n\n"
-        L"Hayır dersen bloklar renkli gösterilir; sonra T tuşuyla indirebilirsin.",
-        L"YukasuBuildLooker - Dokular", MB_YESNO | MB_ICONQUESTION);
-    if (r == IDYES) beginDownload();
-    else if (!flag.empty()) {
-        if (FILE* f = _wfopen(flag.c_str(), L"wb")) fclose(f);
+static void onLoaderResults() {
+    LoadResult r;
+    while (g_loader.take(r)) {
+        g_dirty = true;
+        uploadAtlas();
+        if (r.type == LoadJob::OPEN_JAR) {
+            g_resTried = true;
+            g_jarMs = r.ms;
+            if (r.ok) {
+                g_resOpen = true;
+                g_resVersionName = widen(r.jarVersion);
+                dropTexturedMeshes();
+                if (r.user) {
+                    writeAll(dataFile(L"jar.txt"), narrow(r.jarPath));
+                    g_loader.textures = true;
+                    toast(L"Dokular yüklendi: Minecraft " + g_resVersionName);
+                }
+            } else if (r.user) toast(L"Bu dosya geçerli bir Minecraft .jar dosyası değil", true);
+            continue;
+        }
+        Doc* d = findDoc(r.docId);
+        if (!d) continue;
+        if (r.type == LoadJob::BUILD_SET) {
+            d->building = false;
+            if (!r.ok) { d->setTag = g_loader.tag(); toast(widen(r.error), true); continue; }
+            if (r.data != d->data) continue;  // bu arada dosya yeniden yüklendi
+        } else if (!r.ok) {
+            if (d->state == Doc::READY) { toast(L"Yenilenemedi: " + widen(r.error), true); d->everComplete = true; continue; }
+            d->state = Doc::FAILED;
+            d->error = r.error;
+            continue;
+        } else {
+            releaseMeshes(*d);
+            const Model *o = d->data ? &d->data->model : nullptr, *n = &r.data->model;
+            bool same = o && o->sx == n->sx && o->sy == n->sy && o->sz == n->sz;  // yenilemede görünüm korunur
+            d->data = r.data;
+            d->chunks = std::vector<Chunk>(d->data->chunkUsed.size());
+            if (!same) {
+                d->single = false;
+                d->sliceMin = 0;
+                d->sliceMax = n->sy - 1;
+                d->matScroll = 0;
+                fitCamera(*d);
+            }
+            d->state = Doc::READY;
+            d->thumbDone = false;
+            d->loadMs = r.ms;
+            d->pending = 1;
+            addRecent(d->path);
+            if (n->blockCount == 0) toast(L"Bu yapıda hiç blok yok (tamamen hava)");
+        }
+        d->set = r.set;
+        d->setTag = r.tag;
+        d->materials = std::move(r.materials);
+        d->epoch++;
+        if (d == activeDoc()) sceneChanged();
     }
 }
 
-static void refreshModels() {
-    if (!g_hasModel) return;
-    buildModels();
-    std::unordered_map<std::string, uint32_t> col;
-    for (size_t i = 1; i < g_models.size(); i++)
-        col.emplace(g_info[i].baseName, g_models[i].fromJar ? g_models[i].avgColor : g_info[i].color);
-    for (Material& mt : g_materials) { auto it = col.find(mt.name); if (it != col.end()) mt.color = it->second; }
-    rebuildMesh();
+// ---------------------------------------------------------------- Dosya seçme, dokular
+static void openDialog() {
+    std::vector<wchar_t> buf(65536, 0);
+    std::wstring initDir = g_recent.empty() ? L"" : dirOf(g_recent[0].path);
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"Minecraft şematikleri\0*.schem;*.litematic;*.bp;*.schematic;*.nbt\0Tüm dosyalar (*.*)\0*.*\0";
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = (DWORD)buf.size();
+    if (!initDir.empty()) ofn.lpstrInitialDir = initDir.c_str();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return;
+    std::vector<std::wstring> parts;  // tek dosya: yol; çoklu: klasör, ad, ad...
+    for (const wchar_t* p = buf.data(); *p; p += wcslen(p) + 1) parts.push_back(p);
+    if (parts.size() > 1) {
+        std::wstring dir = parts[0];
+        if (!dir.empty() && dir.back() != L'\\') dir += L'\\';
+        parts.erase(parts.begin());
+        for (auto& p : parts) p = dir + p;
+    }
+    openPaths(parts);
+}
+
+static void openJars(std::vector<std::wstring> jars, bool user) {
+    LoadJob j;
+    j.type = LoadJob::OPEN_JAR; j.jars = std::move(jars); j.user = user;
+    g_loader.push(std::move(j), true);
 }
 
 static void chooseJar() {
-    wchar_t buf[MAX_PATH * 4] = {0};
+    wchar_t buf[MAX_PATH * 4] = {0}, appdata[MAX_PATH];
     std::wstring initDir;
-    wchar_t appdata[MAX_PATH];
     if (GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH)) initDir = std::wstring(appdata) + L"\\.minecraft\\versions";
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -1177,32 +1511,119 @@ static void chooseJar() {
     ofn.nMaxFile = (DWORD)(sizeof(buf) / sizeof(buf[0]));
     ofn.lpstrInitialDir = initDir.c_str();
     ofn.lpstrTitle = L"Dokular için Minecraft sürüm .jar dosyasını seç";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-    if (!GetOpenFileNameW(&ofn)) return;
-    if (g_res.open(buf)) {
-        writeConfigJar(buf);
-        g_textures = true;
-        refreshModels();
-        toast(L"Dokular yüklendi: " + widen(g_res.versionName()));
-    } else {
-        MessageBoxW(g_hwnd, L"Bu dosya geçerli bir Minecraft istemci .jar'ı değil.\n(.minecraft\\versions\\<sürüm>\\<sürüm>.jar seçmelisin)",
-                    L"YukasuBuildLooker", MB_OK | MB_ICONWARNING);
-    }
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
+    if (GetOpenFileNameW(&ofn)) openJars({buf}, true);
 }
 
-static void openDialog() {
-    wchar_t buf[MAX_PATH * 4] = {0};
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = g_hwnd;
-    ofn.lpstrFilter = L"Minecraft Şematikleri (*.schem;*.litematic;*.bp;*.schematic;*.nbt)\0*.schem;*.litematic;*.bp;*.schematic;*.nbt\0"
-                      L"Tüm dosyalar (*.*)\0*.*\0";
-    ofn.lpstrFile = buf;
-    ofn.nMaxFile = (DWORD)(sizeof(buf) / sizeof(buf[0]));
-    std::wstring initDir = g_recent.empty() ? L"" : dirOf(g_recent[0]);
-    if (!initDir.empty()) ofn.lpstrInitialDir = initDir.c_str();
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-    if (GetOpenFileNameW(&ofn)) loadFile(buf);
+static void beginDownload() {
+    startTextureDownload(g_hwnd, WM_DOWNLOAD_DONE, &g_dl);
+    SetTimer(g_hwnd, 2, 150, nullptr);
+    g_dirty = true;
+}
+
+static void toggleTextures() {
+    if (!g_resOpen) {
+        if (g_dl.phase == DownloadState::RUNNING) toast(L"Dokular indiriliyor, biraz bekle");
+        else if (g_resTried) beginDownload();
+        return;
+    }
+    g_loader.textures = !g_loader.textures;
+    saveSettings();
+    toast(g_loader.textures ? L"Dokular açık" : L"Dokular kapalı");
+}
+
+static void saveScreenshot(const std::wstring& forced = L"") {
+    present(false);
+    int w = g_w, h = g_h, stride = (w * 3 + 3) & ~3;
+    std::vector<uint8_t> img((size_t)stride * h);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadBuffer(GL_BACK);
+    glReadPixels(0, 0, w, h, GL_BGR_EXT_, GL_UNSIGNED_BYTE, img.data());
+    std::wstring out = forced;
+    if (out.empty()) {
+        Doc* d = activeDoc();
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring base = d ? d->path.substr(0, d->path.find_last_of(L'.')) : dirOf(exe) + L"\\YukasuBuildLooker";
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        wchar_t ts[64];
+        swprintf(ts, 64, L"_%04d%02d%02d_%02d%02d%02d.bmp", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        out = base + ts;
+    }
+    FILE* f = _wfopen(out.c_str(), L"wb");
+    if (!f) { toast(L"Ekran görüntüsü kaydedilemedi", true); return; }
+    BITMAPFILEHEADER bf{};
+    BITMAPINFOHEADER bi{};
+    bi.biSize = sizeof(bi); bi.biWidth = w; bi.biHeight = h; bi.biPlanes = 1; bi.biBitCount = 24; bi.biCompression = BI_RGB;
+    bi.biSizeImage = (DWORD)img.size();
+    bf.bfType = 0x4D42;
+    bf.bfOffBits = sizeof(bf) + sizeof(bi);
+    bf.bfSize = bf.bfOffBits + (DWORD)img.size();
+    fwrite(&bf, sizeof(bf), 1, f);
+    fwrite(&bi, sizeof(bi), 1, f);
+    fwrite(img.data(), 1, img.size(), f);
+    fclose(f);
+    if (forced.empty()) toast(L"Kaydedildi: " + fileNameOf(out));
+}
+
+static void toggleFullscreen() {
+    DWORD style = (DWORD)GetWindowLongW(g_hwnd, GWL_STYLE);
+    if (!g_fullscreen) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetWindowPlacement(g_hwnd, &g_prevPlacement) || !GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) return;
+        SetWindowLongW(g_hwnd, GWL_STYLE, (LONG)(style & ~WS_OVERLAPPEDWINDOW));
+        SetWindowPos(g_hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    } else {
+        SetWindowLongW(g_hwnd, GWL_STYLE, (LONG)(style | WS_OVERLAPPEDWINDOW));
+        SetWindowPlacement(g_hwnd, &g_prevPlacement);
+        SetWindowPos(g_hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    }
+    g_fullscreen = !g_fullscreen;
+}
+
+// ---------------------------------------------------------------- Dosya ilişkilendirme (yalnızca bu kullanıcı için)
+static const wchar_t* PROGID = L"Software\\Classes\\YukasuBuildLooker.schematic";
+static const wchar_t* ASSOC_EXT[4] = {L".schem", L".litematic", L".schematic", L".bp"};
+
+static std::wstring regGet(const std::wstring& key, const wchar_t* name) {
+    wchar_t b[1024] = L"";
+    DWORD sz = sizeof(b);
+    return RegGetValueW(HKEY_CURRENT_USER, key.c_str(), name, RRF_RT_REG_SZ, nullptr, b, &sz) == ERROR_SUCCESS ? b : L"";
+}
+static bool regSet(const std::wstring& key, const wchar_t* name, const std::wstring& v) {
+    return RegSetKeyValueW(HKEY_CURRENT_USER, key.c_str(), name, REG_SZ, v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+static void setAssoc(bool on) {
+    const std::wstring id = L"YukasuBuildLooker.schematic", cls = L"Software\\Classes\\";
+    bool ok = true;
+    if (on) {
+        wchar_t exe[MAX_PATH * 2];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
+        ok = regSet(PROGID, nullptr, L"Minecraft şematiği") && regSet(std::wstring(PROGID) + L"\\DefaultIcon", nullptr, std::wstring(exe) + L",0") &&
+             regSet(std::wstring(PROGID) + L"\\shell\\open\\command", nullptr, L"\"" + std::wstring(exe) + L"\" \"%1\"");
+        for (const wchar_t* e : ASSOC_EXT) {
+            std::wstring old = regGet(cls + e, nullptr);
+            if (old != id) regSet(std::wstring(PROGID) + L"\\onceki", e, old);  // kapatılınca geri konur
+            ok = ok && regSet(cls + e, nullptr, id);
+            regSet(cls + e + L"\\OpenWithProgids", id.c_str(), L"");
+        }
+    } else {
+        for (const wchar_t* e : ASSOC_EXT) {
+            if (regGet(cls + e, nullptr) == id) {
+                std::wstring old = regGet(std::wstring(PROGID) + L"\\onceki", e);
+                if (old.empty()) RegDeleteKeyValueW(HKEY_CURRENT_USER, (cls + e).c_str(), nullptr);
+                else regSet(cls + e, nullptr, old);
+            }
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, (cls + e + L"\\OpenWithProgids").c_str(), id.c_str());
+        }
+        RegDeleteTreeW(HKEY_CURRENT_USER, PROGID);
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    g_assoc = regGet(cls + L".schem", nullptr) == id;
+    toast(!ok ? L"İlişkilendirme yazılamadı" : on ? L"Şematikler artık bu programla açılacak" : L"İlişkilendirme kaldırıldı", !ok);
 }
 
 // ---------------------------------------------------------------- Güncelleme
@@ -1216,155 +1637,152 @@ static void beginUpdateDownload() {
 static void onUpdateEvent() {
     KillTimer(g_hwnd, 3);
     int ph = g_upd.phase;
-    std::string latest, err;
-    { std::lock_guard<std::mutex> lk(g_upd.mtx); latest = g_upd.latest; err = g_upd.error; }
-    if (ph == UpdateState::AVAILABLE && g_updateNow) {
-        beginUpdateDownload();
-    } else if (ph == UpdateState::AVAILABLE) {
-        toast(L"Yeni sürüm mevcut: v" + widen(latest) + L"  (güncellemek için yeşil butona tıkla)");
-    } else if (ph == UpdateState::UPTODATE) {
-        if (g_upd.manual) toast(L"Program güncel (v" APP_VERSION_W L")");
-    } else if (ph == UpdateState::FAILED) {
-        if (g_updFromDownload)
-            MessageBoxW(g_hwnd, (L"Güncelleme indirilemedi:\n" + widen(err)).c_str(), L"YukasuBuildLooker", MB_OK | MB_ICONWARNING);
-        else if (g_upd.manual)
-            toast(L"Güncelleme denetlenemedi: " + widen(err));
-    } else if (ph == UpdateState::READY) {
+    std::string err;
+    { std::lock_guard<std::mutex> lk(g_upd.mtx); err = g_upd.error; }
+    g_dirty = true;
+    if (ph == UpdateState::AVAILABLE && g_updateNow) beginUpdateDownload();
+    else if (ph == UpdateState::UPTODATE && g_upd.manual) toast(L"Program güncel (v" APP_VERSION_W L")");
+    else if (ph == UpdateState::FAILED && (g_updFromDownload || g_upd.manual)) toast(L"Güncelleme yapılamadı: " + widen(err), true);
+    else if (ph == UpdateState::READY) {
         present();
         saveSettings();
+        std::vector<std::wstring> files;
+        for (auto& d : g_docs) if (d->state != Doc::FAILED) files.push_back(d->path);
         std::wstring e;
-        if (applyUpdateAndRestart(&g_upd, g_hasModel ? g_path : L"", e)) {
-            DestroyWindow(g_hwnd);
-            return;
-        }
+        if (applyUpdateAndRestart(&g_upd, files, e)) { DestroyWindow(g_hwnd); return; }
         g_upd.phase = UpdateState::FAILED;
-        { std::lock_guard<std::mutex> lk(g_upd.mtx); g_upd.error = std::string(); }
-        MessageBoxW(g_hwnd, (L"Güncelleme uygulanamadı:\n" + e).c_str(), L"YukasuBuildLooker", MB_OK | MB_ICONWARNING);
+        toast(L"Güncelleme uygulanamadı: " + e, true);
     }
-    g_dirty = true;
 }
 
 static void onUpdateClicked() {
     int ph = g_upd.phase;
-    if (ph == UpdateState::AVAILABLE) beginUpdateDownload();
-    else if (ph == UpdateState::FAILED && g_updFromDownload) beginUpdateDownload();
-    else if (ph != UpdateState::CHECKING && ph != UpdateState::DOWNLOADING && ph != UpdateState::READY) {
-        g_updFromDownload = false;
+    if (ph == UpdateState::AVAILABLE || (ph == UpdateState::FAILED && g_updFromDownload)) beginUpdateDownload();
+    else if (ph != UpdateState::CHECKING && ph != UpdateState::DOWNLOADING && ph != UpdateState::READY)
         startUpdateCheck(g_hwnd, WM_UPDATE_EVENT, &g_upd, true);
-    }
-    g_dirty = true;
 }
 
-// ---------------------------------------------------------------- Buton işlemleri
+// ---------------------------------------------------------------- Tıklamalar
+static void setQuality(Quality q) {
+    if (q.ao != g_q.ao) for (auto& d : g_docs) d->epoch++;  // gölgeler mesh'in içinde
+    g_q = q;
+    saveSettings();
+    sceneChanged();
+}
+static void showHome(int page) {
+    if (g_page != page) g_scroll = 0;
+    g_page = page;
+    activate(-1);
+}
+
 static void onButton(int id) {
-    switch (id) {
-    case B_OPEN: openDialog(); break;
-    case B_RESUME: if (g_hasModel) g_menu = false; break;
-    case B_SETTINGS: g_menuPage = PAGE_SETTINGS; break;
-    case B_BACK: g_menuPage = PAGE_MAIN; break;
-    case B_QUIT: DestroyWindow(g_hwnd); return;
-    case B_UPDATE: case B_UPD_BANNER: onUpdateClicked(); break;
-    case B_RECENT_CLEAR: g_recent.clear(); saveRecent(); break;
-    case B_SET_TEX:
-        if (!g_res.isOpen()) { offerDownload(true); break; }
-        g_textures = !g_textures;
-        refreshModels();
-        saveSettings();
-        break;
-    case B_SET_BG: g_darkBg = !g_darkBg; saveSettings(); break;
-    case B_SET_GRID: g_showGrid = !g_showGrid; saveSettings(); break;
-    case B_SET_HELP: g_showHelp = !g_showHelp; saveSettings(); break;
-    case B_SET_AUTOUPD: g_autoUpdate = !g_autoUpdate; saveSettings(); break;
-    case B_SENS_MINUS: g_mouseSens = std::max(0.1f, roundf((g_mouseSens - 0.1f) * 10.f) / 10.f); saveSettings(); break;
-    case B_SENS_PLUS: g_mouseSens = std::min(5.f, roundf((g_mouseSens + 0.1f) * 10.f) / 10.f); saveSettings(); break;
-    case B_SPEED_MINUS: g_fpsSpeed = std::max(1.f, g_fpsSpeed - (g_fpsSpeed > 20 ? 5.f : 1.f)); saveSettings(); break;
-    case B_SPEED_PLUS: g_fpsSpeed = std::min(200.f, g_fpsSpeed + (g_fpsSpeed >= 20 ? 5.f : 1.f)); saveSettings(); break;
-    case B_SET_JAR: chooseJar(); break;
-    case B_SET_DOWNLOAD:
-        if (g_dl.phase == DownloadState::RUNNING) toast(L"Dokular zaten indiriliyor...");
-        else beginDownload();
-        break;
-    default:
-        if (id >= B_RECENT0 && id < B_RECENT0 + (int)g_recent.size()) {
-            std::wstring p = g_recent[(size_t)(id - B_RECENT0)];
-            if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                g_recent.erase(g_recent.begin() + (id - B_RECENT0));
-                saveRecent();
-                toast(L"Dosya bulunamadı, listeden kaldırıldı");
-            } else {
-                loadFile(p);
-            }
-        }
-    }
     g_dirty = true;
-}
-
-static bool hitButton(int x, int y) {
-    for (auto it = g_buttons.rbegin(); it != g_buttons.rend(); ++it)
-        if (x >= it->x && x < it->x + it->w && y >= it->y && y < it->y + it->h) {
-            onButton(it->id);
-            return true;
+    Quality q = g_q;
+    switch (id) {
+    case B_NONE: return;
+    case B_OPEN: case B_NEWTAB: openDialog(); return;
+    case B_HOME: showHome(PAGE_HOME); return;
+    case B_GEAR: showHome(PAGE_SETTINGS); return;
+    case B_UPDATE: onUpdateClicked(); return;
+    case B_TEX_DOWNLOAD: case B_SET_DOWNLOAD:
+        if (g_dl.phase == DownloadState::RUNNING) toast(L"Dokular zaten indiriliyor");
+        else beginDownload();
+        return;
+    case B_TEX_DISMISS: g_hideTexNotice = true; writeAll(dataFile(L"no_download.txt"), "1"); return;
+    case B_SET_TEX: toggleTextures(); return;
+    case B_SET_GRID: g_showGrid = !g_showGrid; break;
+    case B_SET_HELP: g_showHelp = !g_showHelp; break;
+    case B_SET_AUTOUPD: g_autoUpdate = !g_autoUpdate; break;
+    case B_SET_AO: q.ao = !q.ao; setQuality(q); return;
+    case B_SENS_MINUS: g_mouseSens = std::max(0.1f, roundf(g_mouseSens * 10.f - 1.f) / 10.f); break;
+    case B_SENS_PLUS: g_mouseSens = std::min(5.f, roundf(g_mouseSens * 10.f + 1.f) / 10.f); break;
+    case B_SPEED_MINUS: g_fpsSpeed = std::max(1.f, roundf(g_fpsSpeed) - (g_fpsSpeed > 20 ? 5.f : 1.f)); break;
+    case B_SPEED_PLUS: g_fpsSpeed = std::min(200.f, roundf(g_fpsSpeed) + (g_fpsSpeed >= 20 ? 5.f : 1.f)); break;
+    case B_SET_JAR: chooseJar(); return;
+    case B_ASSOC: setAssoc(!g_assoc); return;
+    case B_CLOSE_CURRENT: closeTab(g_active); return;
+    case B_RETRY: if (Doc* d = activeDoc()) { d->state = Doc::WAITING; queueLoad(*d); } return;
+    case B_RECENT_CLEAR: while (!g_recent.empty()) removeRecent(g_recent.size() - 1); return;
+    default:
+        if (id >= B_TABX0 && id < B_TABX0 + (int)g_docs.size()) closeTab(id - B_TABX0);
+        else if (id >= B_TAB0 && id < B_TAB0 + (int)g_docs.size()) activate(id - B_TAB0);
+        else if (id >= B_RECENTX0 && id < B_RECENTX0 + (int)g_recent.size()) removeRecent((size_t)(id - B_RECENTX0));
+        else if (id >= B_RECENT0 && id < B_RECENT0 + (int)g_recent.size()) {
+            Recent& r = g_recent[(size_t)(id - B_RECENT0)];
+            r.exists = fileExists(r.path);
+            if (r.exists) openPaths({std::wstring(r.path)});
+            else toast(L"Dosya bulunamadı: " + fileNameOf(r.path), true);
         }
-    return false;
-}
-
-static void saveScreenshot() {
-    render();
-    int w = g_w, h = g_h;
-    int stride = (w * 3 + 3) & ~3;
-    std::vector<uint8_t> px((size_t)stride * h);
-    glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    glReadBuffer(GL_BACK);
-    glReadPixels(0, 0, w, h, GL_BGR_EXT_, GL_UNSIGNED_BYTE, px.data());
-    std::wstring dir;
-    if (!g_path.empty()) {
-        size_t sl = g_path.find_last_of(L"\\/");
-        dir = g_path.substr(0, sl + 1);
-    } else {
-        wchar_t exe[MAX_PATH];
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        dir = exe;
-        dir = dir.substr(0, dir.find_last_of(L"\\/") + 1);
+        else if (id >= B_SCALE0 && id < B_SCALE0 + 4) { q.scale = SCALE_OPTS[(size_t)(id - B_SCALE0)]; setQuality(q); }
+        else if (id >= B_ANISO0 && id < B_ANISO0 + 4) { q.aniso = ANISO_OPTS[(size_t)(id - B_ANISO0)]; setQuality(q); }
+        else if (id >= B_MSAA0 && id < B_MSAA0 + 4) { q.msaa = MSAA_OPTS[(size_t)(id - B_MSAA0)]; setQuality(q); }
+        else if (id >= B_PRESET0 && id < B_PRESET0 + 4) setQuality(PRESETS[id - B_PRESET0]);
+        else if (id >= B_THEME0 && id < B_THEME0 + 3) setTheme(id - B_THEME0);
+        else if (id >= B_NAV0 && id < B_NAV0 + 3) { g_page = id - B_NAV0; g_scroll = 0; }
+        return;
     }
-    std::wstring base = g_fileName.empty() ? L"YukasuBuildLooker" : g_fileName.substr(0, g_fileName.find_last_of(L'.'));
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    wchar_t ts[64];
-    swprintf(ts, 64, L"_%04d%02d%02d_%02d%02d%02d.bmp", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    std::wstring out = dir + base + ts;
-    FILE* f = _wfopen(out.c_str(), L"wb");
-    if (!f) { toast(L"Ekran görüntüsü kaydedilemedi"); return; }
-    BITMAPFILEHEADER bf{};
-    BITMAPINFOHEADER bi{};
-    bi.biSize = sizeof(bi); bi.biWidth = w; bi.biHeight = h; bi.biPlanes = 1; bi.biBitCount = 24; bi.biCompression = BI_RGB;
-    bi.biSizeImage = (DWORD)px.size();
-    bf.bfType = 0x4D42;
-    bf.bfOffBits = sizeof(bf) + sizeof(bi);
-    bf.bfSize = bf.bfOffBits + (DWORD)px.size();
-    fwrite(&bf, sizeof(bf), 1, f);
-    fwrite(&bi, sizeof(bi), 1, f);
-    fwrite(px.data(), 1, px.size(), f);
-    fclose(f);
-    size_t sl = out.find_last_of(L"\\/");
-    toast(L"Ekran görüntüsü kaydedildi: " + out.substr(sl + 1));
+    saveSettings();
+    sceneChanged();
 }
 
-static void toggleFullscreen() {
-    DWORD style = (DWORD)GetWindowLongW(g_hwnd, GWL_STYLE);
-    if (!g_fullscreen) {
-        MONITORINFO mi{sizeof(mi)};
-        if (GetWindowPlacement(g_hwnd, &g_prevPlacement) &&
-            GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
-            SetWindowLongW(g_hwnd, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
-            SetWindowPos(g_hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
-                         mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-            g_fullscreen = true;
-        }
-    } else {
-        SetWindowLongW(g_hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
-        SetWindowPlacement(g_hwnd, &g_prevPlacement);
-        SetWindowPos(g_hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-        g_fullscreen = false;
+static const Hit* hitAt(int x, int y) {
+    for (auto it = g_hits.rbegin(); it != g_hits.rend(); ++it)
+        if (x >= it->x && x < it->x + it->w && y >= it->y && y < it->y + it->h) return &*it;
+    return nullptr;
+}
+
+static void onKey(WPARAM k) {
+    bool ctrl = GetKeyState(VK_CONTROL) & 0x8000, shift = GetKeyState(VK_SHIFT) & 0x8000;
+    g_dirty = true;
+    // Her yerde geçerli
+    if (k == VK_ESCAPE) {
+        if (g_fps) exitFps();
+        else if (g_active >= 0) showHome(PAGE_HOME);
+        else if (g_page != PAGE_HOME) showHome(PAGE_HOME);
+        else for (int i = 0; i < (int)g_docs.size(); i++) if (g_docs[(size_t)i]->id == g_lastDocId) { activate(i); break; }
+        return;
+    }
+    if (k == VK_TAB && ctrl) {
+        int n = (int)g_docs.size() + 1;
+        activate((g_active + 1 + (shift ? n - 1 : 1)) % n - 1);
+        return;
+    }
+    if (k == VK_F4 && ctrl) { closeTab(g_active); return; }
+    if (k == VK_F11) { toggleFullscreen(); return; }
+    if (k == VK_F2) { saveScreenshot(); return; }
+    if (ctrl && k == 'O') { exitFps(); openDialog(); return; }
+    if (ctrl && k == 'J') { exitFps(); chooseJar(); return; }
+    if (k == 'B') { setTheme((g_theme + 1) % 3); return; }
+
+    Doc* d = activeDoc();
+    if (!d) {
+        if (k == VK_NEXT || k == VK_DOWN) g_scroll += px(k == VK_NEXT ? 400 : 60);
+        if (k == VK_PRIOR || k == VK_UP) g_scroll -= px(k == VK_PRIOR ? 400 : 60);
+        return;
+    }
+    if (k == VK_F5 && d->state != Doc::WAITING) {
+        if (d->state == Doc::FAILED) d->state = Doc::WAITING;
+        queueLoad(*d);
+        return;
+    }
+    if (d->state != Doc::READY) return;
+    int top = d->data->model.sy - 1;
+    switch (k) {
+    case 'V': if (g_fps) exitFps(); else enterFps(); break;
+    case 'T': toggleTextures(); break;
+    case 'F': if (!g_fps) fitCamera(*d); break;
+    case 'G': g_showGrid = !g_showGrid; saveSettings(); sceneChanged(); break;
+    case 'H': g_showHelp = !g_showHelp; saveSettings(); break;
+    case 'M': g_showMaterials = !g_showMaterials; break;
+    case 'L':
+        d->single = !d->single;
+        if (d->single && d->sliceMax >= top) d->sliceMax = d->data->model.sy / 2;
+        applySlice(*d);
+        break;
+    case VK_PRIOR: case VK_UP: d->sliceMax += ctrl ? 10 : 1; applySlice(*d); break;
+    case VK_NEXT: case VK_DOWN: d->sliceMax -= ctrl ? 10 : 1; applySlice(*d); break;
+    case VK_HOME: d->single = false; d->sliceMax = top; applySlice(*d); break;
+    case VK_END: d->sliceMax = 0; applySlice(*d); break;
     }
 }
 
@@ -1372,228 +1790,156 @@ static void toggleFullscreen() {
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_SIZE:
-        g_w = std::max(1, (int)LOWORD(lp));
-        g_h = std::max(1, (int)HIWORD(lp));
+        if (wp != SIZE_MINIMIZED) { g_w = std::max(1, (int)LOWORD(lp)); g_h = std::max(1, (int)HIWORD(lp)); g_tabReveal = true; }
+        sceneChanged();
+        return 0;
+    case WM_GETMINMAXINFO:
+        ((MINMAXINFO*)lp)->ptMinTrackSize = {px(720), px(480)};
+        return 0;
+    case WM_PAINT:
+        ValidateRect(hwnd, nullptr);
         g_dirty = true;
         return 0;
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        BeginPaint(hwnd, &ps);
-        EndPaint(hwnd, &ps);
-        g_dirty = true;
-        return 0;
-    }
     case WM_ERASEBKGND: return 1;
     case WM_TIMER:
-        if (!(wp == 2 && g_dl.phase == DownloadState::RUNNING) && !(wp == 3 && g_upd.phase == UpdateState::DOWNLOADING))
-            KillTimer(hwnd, wp);
+        if (!(wp == 2 && g_dl.phase == DownloadState::RUNNING) && !(wp == 3 && g_upd.phase == UpdateState::DOWNLOADING)) KillTimer(hwnd, wp);
         g_dirty = true;
         return 0;
-    case WM_UPDATE_EVENT:
-        onUpdateEvent();
-        return 0;
-    case WM_INPUT: {
+    case WM_LOADER: onLoaderResults(); return 0;
+    case WM_MESH: return 0;  // ana döngüyü uyandırır
+    case WM_UPDATE_EVENT: onUpdateEvent(); return 0;
+    case WM_COPYDATA: {  // ikinci kez açılan program dosyalarını buraya yollar
+        const COPYDATASTRUCT* cd = (const COPYDATASTRUCT*)lp;
+        if (!cd || cd->dwData != COPYDATA_OPEN || cd->cbData > 1u << 20) return FALSE;
+        std::wstring s((const wchar_t*)cd->lpData, cd->cbData / sizeof(wchar_t));
+        std::vector<std::wstring> files;
+        for (size_t a = 0; a < s.size();) {
+            size_t b = std::min(s.size(), s.find(L'\n', a));
+            if (b > a) files.push_back(s.substr(a, b - a));
+            a = b + 1;
+        }
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        openPaths(files);
+        return TRUE;
+    }
+    case WM_INPUT:
         if (g_fps) {
             RAWINPUT ri;
             UINT sz = sizeof(ri);
-            if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
-                ri.header.dwType == RIM_TYPEMOUSE && !(ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+            if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1 && ri.header.dwType == RIM_TYPEMOUSE &&
+                !(ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
                 g_rawDx += ri.data.mouse.lLastX;
                 g_rawDy += ri.data.mouse.lLastY;
-                g_dirty = true;
             }
         }
-        return DefWindowProcW(hwnd, msg, wp, lp);
-    }
-    case WM_ACTIVATE:
-        if (LOWORD(wp) == WA_INACTIVE) exitFps();
         break;
-    case WM_KILLFOCUS:
-        exitFps();
-        break;
+    case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) exitFps(); break;
+    case WM_KILLFOCUS: exitFps(); break;
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) {
-            bool overBtn = false;
-            for (auto& b : g_buttons)
-                if (g_mouseX >= b.x && g_mouseX < b.x + b.w && g_mouseY >= b.y && g_mouseY < b.y + b.h) overBtn = true;
-            SetCursor(LoadCursor(nullptr, overBtn ? IDC_HAND : IDC_ARROW));
+            const Hit* h = hitAt(g_mouseX, g_mouseY);
+            SetCursor(LoadCursor(nullptr, h && h->id != B_NONE ? IDC_HAND : IDC_ARROW));
             return TRUE;
         }
         break;
     case WM_DOWNLOAD_DONE: {
         KillTimer(hwnd, 2);
+        std::wstring path;
+        std::string e;
+        { std::lock_guard<std::mutex> lk(g_dl.mtx); path = g_dl.resultPath; e = g_dl.error; }
+        bool ok = g_dl.phase == DownloadState::DONE;
         if (g_exitAfterDownload) {
-            if (g_dl.phase != DownloadState::DONE) {
-                std::wstring p = appDataDir() + L"\\download_error.txt";
-                if (FILE* f = _wfopen(p.c_str(), L"wb")) { fputs(g_dl.error.c_str(), f); fclose(f); }
-            }
-            PostQuitMessage(g_dl.phase == DownloadState::DONE ? 0 : 2);
+            if (!ok) writeAll(dataFile(L"download_error.txt"), e);
+            PostQuitMessage(ok ? 0 : 2);
             return 0;
         }
-        if (g_dl.phase == DownloadState::DONE) {
-            std::wstring path;
-            { std::lock_guard<std::mutex> lk(g_dl.mtx); path = g_dl.resultPath; }
-            if (g_res.open(path)) {
-                g_textures = true;
-                refreshModels();
-                toast(L"Dokular yüklendi: Minecraft " + widen(g_res.versionName()));
-            } else {
-                MessageBoxW(hwnd, L"İndirilen dosya açılamadı.", L"YukasuBuildLooker", MB_OK | MB_ICONWARNING);
-            }
-        } else {
-            std::string e;
-            { std::lock_guard<std::mutex> lk(g_dl.mtx); e = g_dl.error; }
-            MessageBoxW(hwnd, (L"Dokular indirilemedi:\n" + widen(e) + L"\n\nT tuşuyla tekrar deneyebilirsin.").c_str(),
-                        L"YukasuBuildLooker", MB_OK | MB_ICONWARNING);
-        }
+        if (ok) openJars({path}, true);
+        else toast(L"Dokular indirilemedi: " + widen(e), true);
         g_dirty = true;
         return 0;
     }
     case WM_DROPFILES: {
         HDROP drop = (HDROP)wp;
-        wchar_t buf[MAX_PATH * 4];
-        if (DragQueryFileW(drop, 0, buf, (UINT)(sizeof(buf) / sizeof(buf[0])))) {
-            DragFinish(drop);
-            SetForegroundWindow(hwnd);
-            loadFile(buf);
-        } else DragFinish(drop);
+        std::vector<std::wstring> files;
+        UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < n; i++) {
+            std::wstring s(DragQueryFileW(drop, i, nullptr, 0) + 1, 0);
+            s.resize(DragQueryFileW(drop, i, &s[0], (UINT)s.size()));
+            files.push_back(s);
+        }
+        DragFinish(drop);
+        SetForegroundWindow(hwnd);
+        openPaths(files);
         return 0;
     }
-    case WM_LBUTTONDOWN:
-    case WM_RBUTTONDOWN:
-    case WM_MBUTTONDOWN:
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: {
         if (g_fps) return 0;
         g_mouseX = GET_X_LPARAM(lp);
         g_mouseY = GET_Y_LPARAM(lp);
-        if (msg == WM_LBUTTONDOWN && hitButton(g_mouseX, g_mouseY)) return 0;
-        if (g_menu) return 0;
+        if (const Hit* h = hitAt(g_mouseX, g_mouseY)) {
+            int id = h->id;
+            if (msg == WM_LBUTTONDOWN) onButton(id);
+            else if (msg == WM_MBUTTONDOWN) {
+                if (id >= B_TABX0) closeTab(id - B_TABX0);
+                else if (id >= B_TAB0) closeTab(id - B_TAB0);
+            }
+            return 0;
+        }
+        if (!readyDoc() || g_mouseY < tabBarH()) return 0;
         SetCapture(hwnd);
         if (msg == WM_LBUTTONDOWN && !(GetKeyState(VK_SHIFT) & 0x8000)) g_dragL = true;
         else g_dragR = true;
-        g_lastMx = GET_X_LPARAM(lp);
-        g_lastMy = GET_Y_LPARAM(lp);
+        g_lastMx = g_mouseX;
+        g_lastMy = g_mouseY;
         return 0;
-    case WM_LBUTTONUP:
-    case WM_RBUTTONUP:
-    case WM_MBUTTONUP:
-        g_dragL = g_dragR = false;
-        ReleaseCapture();
+    }
+    case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP:
+        if (g_dragL || g_dragR) { g_dragL = g_dragR = false; ReleaseCapture(); g_dirty = true; }
         return 0;
+    case WM_MOUSELEAVE: g_mouseX = g_mouseY = -1; g_dirty = true; return 0;
     case WM_MOUSEMOVE: {
-        int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
         if (g_fps) return 0;
-        bool wasHot = false, nowHot = false;
-        for (auto& b : g_buttons) {
-            if (g_mouseX >= b.x && g_mouseX < b.x + b.w && g_mouseY >= b.y && g_mouseY < b.y + b.h) wasHot = true;
-            if (mx >= b.x && mx < b.x + b.w && my >= b.y && my < b.y + b.h) nowHot = true;
-        }
+        int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+        TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+        const Hit *a = hitAt(g_mouseX, g_mouseY), *b = hitAt(mx, my);
+        if (a != b) g_dirty = true;  // vurgulama değişti
         g_mouseX = mx; g_mouseY = my;
-        if (wasHot || nowHot) g_dirty = true;  // vurgulamayı güncelle
-        if (g_menu) return 0;
         int dx = mx - g_lastMx, dy = my - g_lastMy;
         g_lastMx = mx; g_lastMy = my;
+        Doc* d = readyDoc();
+        if (!d || (!g_dragL && !g_dragR)) return 0;
+        Camera& c = d->cam;
         if (g_dragL) {
-            g_yaw -= dx * 0.008f;
-            g_pitch += dy * 0.008f;
-            g_pitch = std::max(-1.55f, std::min(1.55f, g_pitch));
-            g_dirty = true;
-        } else if (g_dragR) {
+            c.yaw -= dx * 0.008f;
+            c.pitch = std::max(-1.55f, std::min(1.55f, c.pitch + dy * 0.008f));
+        } else {
             float eye[3], right[3], up[3], fwd[3];
-            cameraVectors(eye, right, up, fwd);
-            float k = 2.f * g_dist * tanf(FOV * 0.5f * 3.14159265f / 180.f) / (float)g_h;
-            g_tx -= (right[0] * dx - up[0] * dy) * k;
-            g_ty -= (right[1] * dx - up[1] * dy) * k;
-            g_tz -= (right[2] * dx - up[2] * dy) * k;
-            g_dirty = true;
+            cameraVectors(c, false, eye, right, up, fwd);
+            float k = 2.f * c.dist * tanf(FOV * 0.5f * 3.14159265f / 180.f) / viewH();
+            c.tx -= (right[0] * dx - up[0] * dy) * k;
+            c.ty -= (right[1] * dx - up[1] * dy) * k;
+            c.tz -= (right[2] * dx - up[2] * dy) * k;
         }
+        sceneChanged();
         return 0;
     }
     case WM_MOUSEWHEEL: {
-        int d = GET_WHEEL_DELTA_WPARAM(wp);
-        if (g_menu) return 0;
-        if (g_fps) {
-            g_fpsSpeed = std::max(1.f, std::min(200.f, g_fpsSpeed * powf(1.25f, d / 120.f)));
-            g_dirty = true;
-            return 0;
-        }
+        float t = GET_WHEEL_DELTA_WPARAM(wp) / 120.f;
+        g_dirty = true;
+        if (g_fps) { g_fpsSpeed = std::max(1.f, std::min(200.f, g_fpsSpeed * powf(1.25f, t))); return 0; }
         POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ScreenToClient(hwnd, &pt);
-        int pw = std::max(300, textWidth(L"minecraft:polished_blackstone_brick_stairs") + 30);
-        if (g_showMaterials && pt.x > g_w - pw - 10) {
-            g_matScroll -= d / 40;
-        } else {
-            g_dist *= powf(0.87f, d / 120.f);
-            g_dist = std::max(1.0f, std::min(20000.f, g_dist));
-        }
-        g_dirty = true;
+        if (pt.y < tabBarH()) { g_tabScroll -= t * px(120); return 0; }
+        Doc* d = activeDoc();
+        if (!d) { g_scroll -= t * px(90); return 0; }
+        if (d->state != Doc::READY) return 0;
+        if (g_showMaterials && pt.x > g_w - materialsW() - px(12)) d->matScroll -= (int)roundf(t * 3);
+        else { d->cam.dist = std::max(1.f, std::min(20000.f, d->cam.dist * powf(0.87f, t))); sceneChanged(); }
         return 0;
     }
-    case WM_KEYDOWN: {
-        bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        if (wp == VK_ESCAPE) {
-            if (g_fps) exitFps();
-            else if (g_menu) {
-                if (g_menuPage != PAGE_MAIN) g_menuPage = PAGE_MAIN;
-                else if (g_hasModel) g_menu = false;
-            } else { g_menu = true; g_menuPage = PAGE_MAIN; g_dragL = g_dragR = false; ReleaseCapture(); }
-            g_dirty = true;
-            return 0;
-        }
-        if (g_menu) {
-            // Menüdeyken sadece genel kısayollar
-            if (wp == 'O' && ctrl) openDialog();
-            else if (wp == VK_F11) toggleFullscreen();
-            else if (wp >= '1' && wp <= '9' && g_menuPage == PAGE_MAIN) onButton(B_RECENT0 + (int)(wp - '1'));
-            return 0;
-        }
-        if (wp == 'V') {
-            if (g_fps) exitFps();
-            else enterFps();
-            return 0;
-        }
-        switch (wp) {
-        case 'O': if (ctrl) openDialog(); break;
-        case 'J': if (ctrl) chooseJar(); break;
-        case 'T':
-            if (!g_res.isOpen()) {
-                if (g_dl.phase == DownloadState::RUNNING) toast(L"Dokular indiriliyor, biraz bekle...");
-                else offerDownload(true);
-                break;
-            }
-            g_textures = !g_textures;
-            refreshModels();
-            saveSettings();
-            toast(g_textures ? L"Dokular açık" : L"Dokular kapalı (renkli mod)");
-            break;
-        case 'F': if (!g_fps) fitCamera(); break;
-        case 'G': g_showGrid = !g_showGrid; saveSettings(); g_dirty = true; break;
-        case 'H': g_showHelp = !g_showHelp; saveSettings(); g_dirty = true; break;
-        case 'M': g_showMaterials = !g_showMaterials; g_dirty = true; break;
-        case 'B': g_darkBg = !g_darkBg; saveSettings(); g_dirty = true; break;
-        case 'L':
-            if (g_hasModel) {
-                g_singleLayer = !g_singleLayer;
-                if (g_singleLayer && g_sliceMax >= g_model.sy - 1) g_sliceMax = g_model.sy / 2;
-                applySlice();
-            }
-            break;
-        case VK_PRIOR: case VK_UP:
-            if (g_hasModel) { g_sliceMax += ctrl ? 10 : 1; applySlice(); }
-            break;
-        case VK_NEXT: case VK_DOWN:
-            if (g_hasModel) { g_sliceMax -= ctrl ? 10 : 1; applySlice(); }
-            break;
-        case VK_HOME:
-            if (g_hasModel) { g_singleLayer = false; g_sliceMax = g_model.sy - 1; applySlice(); }
-            break;
-        case VK_END:
-            if (g_hasModel) { g_sliceMax = 0; applySlice(); }
-            break;
-        case VK_F2: saveScreenshot(); break;
-        case VK_F11: toggleFullscreen(); break;
-        }
-        return 0;
-    }
+    case WM_KEYDOWN: onKey(wp); return 0;
     case WM_DESTROY:
         exitFps();
         saveSettings();
@@ -1603,45 +1949,107 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static int chooseMsaaFormat(HINSTANCE hi) {
-    WNDCLASSW wc{};
-    wc.lpfnWndProc = DefWindowProcW;
-    wc.hInstance = hi;
-    wc.lpszClassName = L"YBLDummy";
-    RegisterClassW(&wc);
-    HWND w = CreateWindowW(L"YBLDummy", L"", WS_OVERLAPPEDWINDOW, 0, 0, 16, 16, nullptr, nullptr, hi, nullptr);
-    if (!w) return 0;
-    HDC dc = GetDC(w);
-    PIXELFORMATDESCRIPTOR pfd{};
-    pfd.nSize = sizeof(pfd); pfd.nVersion = 1;
-    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
-    pfd.iPixelType = PFD_TYPE_RGBA; pfd.cColorBits = 32; pfd.cDepthBits = 24;
-    SetPixelFormat(dc, ChoosePixelFormat(dc, &pfd), &pfd);
-    HGLRC rc = wglCreateContext(dc);
-    int fmt = 0;
-    if (rc && wglMakeCurrent(dc, rc)) {
-        auto choose = (PFNWGLCHOOSEPIXELFORMATARB)wglGetProcAddress("wglChoosePixelFormatARB");
-        if (choose) {
-            for (int samples : {8, 4, 2}) {
-                int attrs[] = {0x2001, 1, 0x2010, 1, 0x2011, 1, 0x2013, 0x202B, 0x2014, 32, 0x2022, 24, 0x2023, 8,
-                               0x2041, 1, 0x2042, samples, 0};
-                UINT n = 0;
-                int f = 0;
-                if (choose(dc, attrs, nullptr, 1, &f, &n) && n > 0) { fmt = f; break; }
-            }
-        }
-        wglMakeCurrent(nullptr, nullptr);
+// Program zaten açıksa dosyaları ona yolla ve onu öne getir
+static bool forwardToRunning(const std::vector<std::wstring>& files) {
+    HWND w = nullptr;
+    for (int i = 0; i < 100 && !(w = FindWindowW(WND_CLASS, nullptr)); i++) Sleep(50);  // ilk örnek henüz açılıyor olabilir
+    if (!w) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    AllowSetForegroundWindow(pid);
+    std::wstring s;
+    for (auto& f : files) s += fullPath(f) + L"\n";
+    COPYDATASTRUCT cd{COPYDATA_OPEN, (DWORD)(s.size() * sizeof(wchar_t)), (void*)s.data()};
+    DWORD_PTR res = 0;
+    if (!SendMessageTimeoutW(w, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 10000, &res) || !res) return false;
+    SetForegroundWindow(w);  // öne getirme hakkı kullanıcının yeni başlattığı bu süreçte
+    return true;
+}
+
+static void pumpMessages(bool& quit, int& code) {
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) { quit = true; code = (int)msg.wParam; return; }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
-    if (rc) wglDeleteContext(rc);
-    ReleaseDC(w, dc);
-    DestroyWindow(w);
-    UnregisterClassW(L"YBLDummy", hi);
-    return fmt;
+}
+
+static void writeStats(const std::wstring& path) {  // geliştirme: yükleme ve çizim süreleri
+    std::string s;
+    char b[400];
+    for (auto& dp : g_docs) {
+        Doc& d = *dp;
+        if (d.state != Doc::READY) { s += "FAILED " + narrow(d.title) + ": " + d.error + "\n"; continue; }
+        size_t quads = 0, bytes = 0;
+        for (auto& c : d.chunks) { quads += (size_t)(c.opaque.count + c.trans.count) / 4; bytes += c.opaque.bytes() + c.trans.bytes(); }
+        snprintf(b, sizeof(b), "%s blocks=%llu chunks=%d quads=%zu vram=%.1fMB load=%.0fms first=%.0fms all=%.0fms pending=%d\n", narrow(d.title).c_str(),
+                 (unsigned long long)d.data->model.blockCount, d.usedChunks, quads, bytes / 1048576.0, d.loadMs, d.firstMs, d.totalMs, d.pending);
+        s += b;
+    }
+    if (Doc* d = readyDoc()) {
+        glSwapInterval(0);
+        auto t0 = std::chrono::steady_clock::now();
+        long drawn = 0;
+        for (int i = 0; i < 120; i++) { d->cam.yaw += 0.0523599f; g_sceneDirty = true; present(); glFinish(); drawn += g_drawnChunks; }
+        double scene = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 120;
+        t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 120; i++) { present(); glFinish(); }
+        double ui = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 120;
+        snprintf(b, sizeof(b), "jar=%.0fms frame=%.2fms ui_only=%.2fms drawn_chunks=%.0f size=%dx%d msaa=%d scale=%d\n", g_jarMs, scene, ui, drawn / 120.0, g_w, g_h, g_target.samples, g_q.scale);
+        s += b;
+    }
+    if (FILE* f = _wfopen(path.c_str(), L"wb")) { fwrite(s.data(), 1, s.size(), f); fclose(f); }
 }
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     SetProcessDPIAware();
-    int msaaFmt = chooseMsaaFormat(hi);
+    std::vector<std::wstring> files;
+    std::wstring shotPath, statsPath, jarReq;
+    int layerReq = -1, pageReq = -1, quality = -1, theme = -1, tabReq = -1, reqW = 0, reqH = 0;
+    float cam[3] = {0, 0, 0}, scrollReq = 0;
+    bool camReq = false, noTex = false, autoDownload = false, forceFps = false, updated = false, noUpdateCheck = false, noGrid = false;
+    int argc = 0;
+    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        for (int i = 1; i < argc; i++) {
+            std::wstring a = argv[i];
+            auto next = [&] { return i + 1 < argc ? argv[++i] : (LPWSTR)L"0"; };
+            if (a == L"--shot") shotPath = next();
+            else if (a == L"--stats") statsPath = next();
+            else if (a == L"--jar") jarReq = next();
+            else if (a == L"--cam") { camReq = true; for (float& c : cam) c = (float)_wtof(next()); }
+            else if (a == L"--layer") layerReq = _wtoi(next());
+            else if (a == L"--quality") quality = _wtoi(next());
+            else if (a == L"--theme") theme = _wtoi(next());
+            else if (a == L"--tab") tabReq = _wtoi(next());
+            else if (a == L"--size") { reqW = _wtoi(next()); reqH = _wtoi(next()); }
+            else if (a == L"--scroll") scrollReq = (float)_wtof(next());
+            else if (a == L"--materials") g_showMaterials = true;
+            else if (a == L"--notex") noTex = true;
+            else if (a == L"--nogrid") noGrid = true;
+            else if (a == L"--download") autoDownload = true;
+            else if (a == L"--exit-after-download") g_exitAfterDownload = true;
+            else if (a == L"--menu") pageReq = PAGE_HOME;
+            else if (a == L"--settings") pageReq = PAGE_SETTINGS;
+            else if (a == L"--keys") pageReq = PAGE_KEYS;
+            else if (a == L"--fps") forceFps = true;
+            else if (a == L"--updated") updated = true;
+            else if (a == L"--no-update-check") noUpdateCheck = true;
+            else if (a == L"--update-now") g_updateNow = true;
+            else if (!a.empty() && a[0] != L'-') files.push_back(a);
+        }
+        LocalFree(argv);
+    }
+    bool test = !shotPath.empty() || !statsPath.empty();
+    g_persist = !test;
+
+    // Tek örnek: açık olan varsa dosyaları ona devret
+    HANDLE mutex = nullptr;
+    if (!test && !g_exitAfterDownload) {
+        mutex = CreateMutexW(nullptr, FALSE, L"Local\\YukasuBuildLooker.TekOrnek");
+        DWORD r = WaitForSingleObject(mutex, updated ? 10000 : 0);  // güncellemede eski sürümün kapanmasını bekle
+        if (r == WAIT_TIMEOUT && forwardToRunning(files)) return 0;
+    }
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -1649,198 +2057,142 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hi;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
-    wc.hIconSm = wc.hIcon;
-    wc.lpszClassName = L"YukasuBuildLooker";
+    wc.hIcon = wc.hIconSm = LoadIconW(hi, MAKEINTRESOURCEW(1));
+    wc.lpszClassName = test ? L"YukasuBuildLookerTest" : WND_CLASS;
     RegisterClassExW(&wc);
+    loadSettings();
+    if (quality >= 0 && quality < 4) g_q = PRESETS[quality];
+    if (theme >= 0 && theme < 3) { g_theme = theme; T = &THEMES[theme]; }
+    if (noTex) g_loader.textures = false;
+    if (noGrid) g_showGrid = false;
 
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-    int ww = std::min(1600, sw * 3 / 4), wh = std::min(1000, sh * 3 / 4);
-    g_hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, L"YukasuBuildLooker", L"YukasuBuildLooker", WS_OVERLAPPEDWINDOW,
-                             (sw - ww) / 2, (sh - wh) / 2, ww, wh, nullptr, nullptr, hi, nullptr);
+    int ww = reqW ? reqW : std::min(1600, sw * 3 / 4), wh = reqH ? reqH : std::min(1000, sh * 3 / 4);
+    g_hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"YukasuBuildLooker", WS_OVERLAPPEDWINDOW, (sw - ww) / 2, (sh - wh) / 2, ww, wh,
+                             nullptr, nullptr, hi, nullptr);
     if (!g_hwnd) return 1;
     g_hdc = GetDC(g_hwnd);
-
     PIXELFORMATDESCRIPTOR pfd{};
     pfd.nSize = sizeof(pfd); pfd.nVersion = 1;
     pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
-    pfd.iPixelType = PFD_TYPE_RGBA; pfd.cColorBits = 32; pfd.cDepthBits = 24; pfd.cStencilBits = 8;
-    int fmt = msaaFmt;
-    if (fmt) DescribePixelFormat(g_hdc, fmt, sizeof(pfd), &pfd);
-    else fmt = ChoosePixelFormat(g_hdc, &pfd);
-    if (!SetPixelFormat(g_hdc, fmt, &pfd)) {
-        fmt = ChoosePixelFormat(g_hdc, &pfd);
-        SetPixelFormat(g_hdc, fmt, &pfd);
-        msaaFmt = 0;
-    }
-    g_rc = wglCreateContext(g_hdc);
-    if (!g_rc || !wglMakeCurrent(g_hdc, g_rc)) {
+    pfd.iPixelType = PFD_TYPE_RGBA; pfd.cColorBits = 32; pfd.cDepthBits = 24;
+    SetPixelFormat(g_hdc, ChoosePixelFormat(g_hdc, &pfd), &pfd);
+    HGLRC glrc = wglCreateContext(g_hdc);
+    if (!glrc || !wglMakeCurrent(g_hdc, glrc)) {
         MessageBoxW(nullptr, L"OpenGL başlatılamadı. Ekran kartı sürücülerini güncelleyin.", L"YukasuBuildLooker", MB_ICONERROR);
         return 1;
     }
-    pglGenBuffers = (PFNGLGENBUFFERS)wglGetProcAddress("glGenBuffers");
-    pglBindBuffer = (PFNGLBINDBUFFER)wglGetProcAddress("glBindBuffer");
-    pglBufferData = (PFNGLBUFFERDATA)wglGetProcAddress("glBufferData");
-    pglDeleteBuffers = (PFNGLDELETEBUFFERS)wglGetProcAddress("glDeleteBuffers");
-    if (!pglGenBuffers || !pglBindBuffer || !pglBufferData || !pglDeleteBuffers) {
-        pglGenBuffers = (PFNGLGENBUFFERS)wglGetProcAddress("glGenBuffersARB");
-        pglBindBuffer = (PFNGLBINDBUFFER)wglGetProcAddress("glBindBufferARB");
-        pglBufferData = (PFNGLBUFFERDATA)wglGetProcAddress("glBufferDataARB");
-        pglDeleteBuffers = (PFNGLDELETEBUFFERS)wglGetProcAddress("glDeleteBuffersARB");
-        if (!pglGenBuffers || !pglBindBuffer || !pglBufferData || !pglDeleteBuffers) pglGenBuffers = nullptr;
-    }
-    if (auto swap = (PFNWGLSWAPINTERVALEXT)wglGetProcAddress("wglSwapIntervalEXT")) swap(1);
-    if (msaaFmt) glEnable(GL_MULTISAMPLE_ARB);
+    glLoadExtensions();
+    glSwapInterval(1);
     glDisable(GL_CULL_FACE);
     glShadeModel(GL_SMOOTH);
-    glHint(GL_LINE_SMOOTH_HINT, GL_NICEST);
-    if (const char* ext = (const char*)glGetString(GL_EXTENSIONS))
-        if (strstr(ext, "GL_EXT_texture_filter_anisotropic")) glGetFloatv(0x84FF, &g_maxAniso);
-    buildFonts();
-    loadSettings();
+    uiInit(g_hdc);
+    applyTitleBarTheme();
     loadRecent();
     cleanupOldExe();
-    initTextures();
+    g_hideTexNotice = test || fileExists(dataFile(L"no_download.txt"));
     uploadAtlas();
-    {
-        RAWINPUTDEVICE rid{0x01, 0x02, 0, g_hwnd};  // fare (FPS modu için ham hareket)
-        RegisterRawInputDevices(&rid, 1, sizeof(rid));
-    }
+    RAWINPUTDEVICE rid{0x01, 0x02, 0, g_hwnd};  // FPS modu için ham fare hareketi
+    RegisterRawInputDevices(&rid, 1, sizeof(rid));
 
-    ShowWindow(g_hwnd, show);
-    UpdateWindow(g_hwnd);
+    g_pool.start(g_hwnd, WM_MESH);
+    g_loader.start(g_hwnd, WM_LOADER);
+    std::string cfg = readAll(dataFile(L"jar.txt"));
+    while (!cfg.empty() && isspace((unsigned char)cfg.back())) cfg.pop_back();
+    openJars({jarReq, widen(cfg), findMinecraftJar(), findDownloadedJar()}, false);
+    activate(-1);
+    openPaths(files);
+
     RECT rc;
     GetClientRect(g_hwnd, &rc);
-    g_w = std::max(1, (int)(rc.right - rc.left));
-    g_h = std::max(1, (int)(rc.bottom - rc.top));
+    g_w = std::max(1, (int)rc.right);
+    g_h = std::max(1, (int)rc.bottom);
+    bool quit = false;
+    int code = 0;
 
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    std::wstring shotPath;
-    int layerReq = -1;
-    bool autoDownload = false, forceMenu = false, forceFps = false, updated = false, noUpdateCheck = false;
-    int menuPageReq = PAGE_MAIN;
-    if (argv) {
-        for (int i = 1; i < argc; i++) {
-            std::wstring a = argv[i];
-            if (a == L"--shot" && i + 1 < argc) shotPath = argv[++i];
-            else if (a == L"--materials") g_showMaterials = true;
-            else if (a == L"--notex") { g_textures = false; if (g_hasModel) refreshModels(); }
-            else if (a == L"--jar" && i + 1 < argc) { if (g_res.open(argv[++i]) && g_hasModel) refreshModels(); }
-            else if (a == L"--download") { autoDownload = true; }
-            else if (a == L"--exit-after-download") { g_exitAfterDownload = true; }
-            else if (a == L"--cam" && i + 3 < argc) {
-                g_yaw = (float)_wtof(argv[++i]) * 3.14159265f / 180.f;
-                g_pitch = (float)_wtof(argv[++i]) * 3.14159265f / 180.f;
-                g_dist *= (float)_wtof(argv[++i]);
-                g_dirty = true;
-            }
-            else if (a == L"--layer" && i + 1 < argc) layerReq = _wtoi(argv[++i]);
-            else if (a == L"--menu") forceMenu = true;
-            else if (a == L"--settings") { forceMenu = true; menuPageReq = PAGE_SETTINGS; }
-            else if (a == L"--fps") forceFps = true;
-            else if (a == L"--updated") updated = true;
-            else if (a == L"--no-update-check") noUpdateCheck = true;
-            else if (a == L"--update-now") g_updateNow = true;
-            else if (!a.empty() && a[0] != L'-') loadFile(a);
+    if (test) {  // otomatik test: her şey hazır olana kadar bekle, çiz, kaydet, çık
+        ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+        auto settle = [&] { do { pumpMessages(quit, code); pumpMeshes(); if (!g_docs.empty()) present(); else Sleep(1); } while (busy() && !quit); };
+        settle();
+        if (tabReq >= 0) { activate(tabReq - 1); settle(); }
+        if (Doc* d = readyDoc()) {
+            if (camReq) { d->cam.yaw = cam[0] * 3.14159265f / 180.f; d->cam.pitch = cam[1] * 3.14159265f / 180.f; d->cam.dist *= cam[2]; }
+            if (layerReq >= 0) { d->single = true; d->sliceMax = layerReq; applySlice(*d); }
+            if (forceFps) { g_fps = true; d->cam.ex = d->data->model.sx * 0.5f; d->cam.ey = 2.6f; d->cam.ez = d->data->model.sz * 0.5f; d->cam.pitch = 0.05f; }
+            settle();
         }
-        LocalFree(argv);
-    }
-    if (layerReq >= 0 && g_hasModel) { g_singleLayer = true; g_sliceMax = layerReq; applySlice(); }
-    if (forceMenu) { g_menu = true; g_menuPage = menuPageReq; }
-    if (forceFps && g_hasModel) {
-        // Test için: imleci kilitlemeden FPS görünümü (yapının içinden, yerden 2 blok yukarıda)
-        float eye[3], right[3], up[3], fwd[3];
-        cameraVectors(eye, right, up, fwd);
-        g_ex = g_model.sx * 0.5f; g_ey = 2.6f; g_ez = g_model.sz * 0.5f;
-        g_fps = true;
-        g_pitch = 0.05f;
-    }
-    if (!shotPath.empty()) {
-        // Otomatik test: tek kare çizip BMP kaydeder ve çıkar
-        render();
-        int w = g_w, h = g_h, stride = (w * 3 + 3) & ~3;
-        std::vector<uint8_t> px((size_t)stride * h);
-        glPixelStorei(GL_PACK_ALIGNMENT, 4);
-        glReadBuffer(GL_BACK);
-        glReadPixels(0, 0, w, h, GL_BGR_EXT_, GL_UNSIGNED_BYTE, px.data());
-        if (FILE* f = _wfopen(shotPath.c_str(), L"wb")) {
-            BITMAPFILEHEADER bf{}; BITMAPINFOHEADER bi{};
-            bi.biSize = sizeof(bi); bi.biWidth = w; bi.biHeight = h; bi.biPlanes = 1; bi.biBitCount = 24;
-            bf.bfType = 0x4D42; bf.bfOffBits = sizeof(bf) + sizeof(bi); bf.bfSize = bf.bfOffBits + (DWORD)px.size();
-            fwrite(&bf, sizeof(bf), 1, f); fwrite(&bi, sizeof(bi), 1, f); fwrite(px.data(), 1, px.size(), f);
-            fclose(f);
-        }
+        if (pageReq >= 0) showHome(pageReq);
+        g_dt = 10;  // geçiş animasyonlarını atla
+        present(false);
+        g_scroll = scrollReq;
+        sceneChanged();
+        if (!shotPath.empty()) saveScreenshot(shotPath);
+        if (!statsPath.empty()) writeStats(statsPath);
+        g_pool.stop();
+        g_loader.stop();
         return 0;
     }
-    if (autoDownload) beginDownload();
-    else offerDownload(false);
+
+    if (pageReq >= 0) showHome(pageReq);
+    pumpMeshes();
+    present();  // pencere boş görünmeden ilk kare hazır olsun
+    ShowWindow(g_hwnd, show);
     if (updated) toast(L"Güncelleme tamamlandı: v" APP_VERSION_W);
-    if ((g_autoUpdate || g_updateNow) && !noUpdateCheck && !g_exitAfterDownload)
-        startUpdateCheck(g_hwnd, WM_UPDATE_EVENT, &g_upd, g_updateNow);
+    if (autoDownload) beginDownload();
+    if ((g_autoUpdate || g_updateNow) && !noUpdateCheck && !g_exitAfterDownload) startUpdateCheck(g_hwnd, WM_UPDATE_EVENT, &g_upd, g_updateNow);
 
     LARGE_INTEGER freq, last, now;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&last);
-    MSG msg;
     for (;;) {
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) return (int)msg.wParam;
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        pumpMessages(quit, code);
+        if (quit) break;
         QueryPerformanceCounter(&now);
-        float dt = (float)(now.QuadPart - last.QuadPart) / (float)freq.QuadPart;
+        g_dt = std::min(0.1f, (float)(now.QuadPart - last.QuadPart) / (float)freq.QuadPart);
         last = now;
-        dt = std::min(dt, 0.1f);
+        g_time = fmodf(g_time + g_dt, 1000.f);
 
-        bool active = GetForegroundWindow() == g_hwnd;
-        float mvF = 0, mvR = 0, mvU = 0;
-        if (g_fps && (g_rawDx || g_rawDy)) {
-            float k = 0.0022f * g_mouseSens;
-            g_yaw -= g_rawDx * k;
-            g_pitch += g_rawDy * k;
-            g_pitch = std::max(-1.55f, std::min(1.55f, g_pitch));
-            g_rawDx = g_rawDy = 0;
-            g_dirty = true;
+        Doc* d = readyDoc();
+        bool moving = false;
+        if (d && GetForegroundWindow() == g_hwnd) {
+            Camera& c = d->cam;
+            if (g_fps && (g_rawDx || g_rawDy)) {
+                float k = 0.0022f * g_mouseSens;
+                c.yaw -= g_rawDx * k;
+                c.pitch = std::max(-1.55f, std::min(1.55f, c.pitch + g_rawDy * k));
+                g_rawDx = g_rawDy = 0;
+                sceneChanged();
+            }
+            auto down = [](int k) { return (GetAsyncKeyState(k) & 0x8000) != 0; };
+            float f = (float)down('W') - (float)down('S'), r = (float)down('D') - (float)down('A');
+            float u = (float)down(VK_SPACE) - (float)down(VK_SHIFT);
+            if (down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN)) f = r = u = 0;
+            moving = (f != 0 || r != 0 || u != 0) && !g_dragL && !g_dragR;
+            if (moving) {
+                float speed = (g_fps ? g_fpsSpeed : std::max(8.f, c.dist * 0.9f)) * g_dt * (down(VK_CONTROL) ? 3.f : 1.f);
+                float len = std::max(1.f, sqrtf(f * f + r * r));
+                float sy = sinf(c.yaw), cy = cosf(c.yaw);
+                float dx = (-sy * f + cy * r) / len * speed, dz = (-cy * f - sy * r) / len * speed, dy = u * speed;
+                if (g_fps) { c.ex += dx; c.ey += dy; c.ez += dz; }
+                else { c.tx += dx; c.ty += dy; c.tz += dz; }
+                sceneChanged();
+            }
         }
-        if (active && !g_menu) {
-            if (GetAsyncKeyState('W') & 0x8000) mvF += 1;
-            if (GetAsyncKeyState('S') & 0x8000) mvF -= 1;
-            if (GetAsyncKeyState('D') & 0x8000) mvR += 1;
-            if (GetAsyncKeyState('A') & 0x8000) mvR -= 1;
-            if (GetAsyncKeyState(VK_SPACE) & 0x8000) mvU += 1;
-            if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mvU -= 1;
-            if (GetAsyncKeyState(VK_CONTROL) & 0x8000) { /* hız çarpanı aşağıda */ }
-        }
-        bool moving = (mvF != 0 || mvR != 0 || mvU != 0) && !(g_dragL || g_dragR);
-        if (moving && g_fps) {
-            float speed = g_fpsSpeed * dt;
-            if (GetAsyncKeyState(VK_CONTROL) & 0x8000) speed *= 3.f;
-            float fx = -sinf(g_yaw), fz = -cosf(g_yaw);   // yatay ileri
-            float rx = cosf(g_yaw), rz = -sinf(g_yaw);
-            float len = sqrtf(mvF * mvF + mvR * mvR);
-            if (len > 1.f) { mvF /= len; mvR /= len; }
-            g_ex += (fx * mvF + rx * mvR) * speed;
-            g_ez += (fz * mvF + rz * mvR) * speed;
-            g_ey += mvU * speed;
-            g_dirty = true;
-        } else if (moving) {
-            float speed = std::max(8.f, g_dist * 0.9f) * dt;
-            if (GetAsyncKeyState(VK_CONTROL) & 0x8000) speed *= 3.f;
-            float fx = -sinf(g_yaw), fz = -cosf(g_yaw);
-            float rx = cosf(g_yaw), rz = -sinf(g_yaw);
-            g_tx += (fx * mvF + rx * mvR) * speed;
-            g_tz += (fz * mvF + rz * mvR) * speed;
-            g_ty += mvU * speed;
-            g_dirty = true;
-        }
-        if (g_dirty) {
+        pumpMeshes();
+        if (IsIconic(g_hwnd)) { if (g_ready.empty()) WaitMessage(); continue; }
+        if (g_dirty || g_animating) {
             g_dirty = false;
+            auto t0 = std::chrono::steady_clock::now();
             present();
-        } else if (!moving) {
+            // Pencere örtülüyken dikey eşitleme beklemeyebilir; işlemciyi boşa yakma
+            if (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(4)) Sleep(4);
+        } else if (!moving && g_ready.empty()) {
             WaitMessage();
             QueryPerformanceCounter(&last);
         }
     }
+    g_pool.stop();
+    g_loader.stop();
+    if (mutex) { ReleaseMutex(mutex); CloseHandle(mutex); }
+    return code;
 }

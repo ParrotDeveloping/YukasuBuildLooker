@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -41,9 +42,10 @@ public:
             e.local = u32(cd + 42);
             if (cd + 46 + nl > n) break;
             std::string name((const char*)&data_[cd + 46], nl);
-            entries_.emplace(std::move(name), e);
+            if (wanted(name)) entries_.emplace(std::move(name), e);
             cd += 46 + nl + xl + cl;
         }
+        compact();
         return !entries_.empty();
     }
     bool isOpen() const { return !entries_.empty(); }
@@ -66,6 +68,27 @@ public:
     }
 
 private:
+    // Jar'ın yalnızca blok model ve dokuları gerekir (40 MB yerine birkaç MB bellek)
+    static bool wanted(const std::string& n) {
+        for (const char* p : {"assets/minecraft/blockstates/", "assets/minecraft/models/", "assets/minecraft/textures/block",
+                              "assets/minecraft/textures/item", "assets/minecraft/textures/entity"})
+            if (n.compare(0, strlen(p), p) == 0) return true;
+        return false;
+    }
+    void compact() {
+        std::vector<uint8_t> out;
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            Entry& e = it->second;
+            size_t p = e.local;
+            size_t end = p + 30 <= data_.size() ? p + 30 + u16(p + 26) + u16(p + 28) + (size_t)e.compSize : SIZE_MAX;
+            if (end > data_.size()) { it = entries_.erase(it); continue; }
+            e.local = (uint32_t)out.size();
+            out.insert(out.end(), data_.begin() + (ptrdiff_t)p, data_.begin() + (ptrdiff_t)end);
+            ++it;
+        }
+        out.shrink_to_fit();
+        data_.swap(out);
+    }
     struct Entry { uint16_t method; uint32_t compSize, size, local; };
     std::vector<uint8_t> data_;
     std::unordered_map<std::string, Entry> entries_;

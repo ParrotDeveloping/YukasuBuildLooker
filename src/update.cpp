@@ -133,7 +133,7 @@ void startUpdateDownload(HWND notifyWnd, UINT notifyMsg, UpdateState* st) {
     std::thread(downloadWorker, notifyWnd, notifyMsg, st).detach();
 }
 
-bool applyUpdateAndRestart(UpdateState* st, const std::wstring& reopenFile, std::wstring& err) {
+bool applyUpdateAndRestart(UpdateState* st, const std::vector<std::wstring>& reopenFiles, std::wstring& err) {
     std::wstring exe = exePath(), neu;
     { std::lock_guard<std::mutex> lk(st->mtx); neu = st->newExe; }
     if (exe.empty() || neu.empty()) { err = L"Güncelleme dosyası bulunamadı"; return false; }
@@ -150,7 +150,8 @@ bool applyUpdateAndRestart(UpdateState* st, const std::wstring& reopenFile, std:
         return false;
     }
     std::wstring cmd = L"\"" + exe + L"\" --updated";
-    if (!reopenFile.empty()) cmd += L" \"" + reopenFile + L"\"";
+    for (const std::wstring& f : reopenFiles)
+        if (cmd.size() + f.size() < 30000) cmd += L" \"" + f + L"\"";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
