@@ -27,6 +27,7 @@
 
 #include "download.hpp"
 #include "gfx.hpp"
+#include "keys.hpp"
 #include "scene.hpp"
 #include "update.hpp"
 #include "version.hpp"
@@ -136,10 +137,15 @@ static bool g_assoc = false;               // .schem dosyaları bu programla mı
 enum Id {
     B_NONE, B_OPEN, B_HOME, B_NEWTAB, B_GEAR, B_NAV0 = 10, B_RECENT_CLEAR = 20, B_UPDATE, B_TEX_DOWNLOAD, B_TEX_DISMISS,
     B_SET_TEX, B_SET_GRID, B_SET_HELP, B_SET_AUTOUPD, B_SENS_MINUS, B_SENS_PLUS, B_SPEED_MINUS, B_SPEED_PLUS,
-    B_SET_JAR, B_SET_DOWNLOAD, B_SET_AO, B_ASSOC, B_CLOSE_CURRENT, B_RETRY,
+    B_SET_JAR, B_SET_DOWNLOAD, B_SET_AO, B_ASSOC, B_CLOSE_CURRENT, B_RETRY, B_SET_KEYS, B_KEYS_RESET,
     B_THEME0 = 60, B_PRESET0 = 70, B_MSAA0 = 80, B_ANISO0 = 90, B_SCALE0 = 100,
-    B_RECENT0 = 200, B_RECENTX0 = 300, B_TAB0 = 1000, B_TABX0 = 100000
+    B_RECENT0 = 200, B_RECENTX0 = 300, B_KEY0 = 400, B_KEYR0 = 450, B_TAB0 = 1000, B_TABX0 = 100000
 };
+
+// Kısayol atama
+static int g_capture = AC_NONE;            // yeni tuşu beklenen işlem
+static WPARAM g_swallow = 0;               // az önce atanan tuş: basılı kaldıkça çalışmasın
+static ULONGLONG g_resetArmed = 0;         // "hepsini sıfırla" ikinci tıklamayı bekliyor
 
 // Güncelleme
 static UpdateState g_upd;
@@ -245,6 +251,7 @@ static int viewH() { return std::max(1, g_h - tabBarH()); }
 // ---------------------------------------------------------------- Ayarlar
 static void loadSettings() {
     std::wstring p = dataFile(L"settings.ini");
+    keysLoad(p);
     if (p.empty()) return;
     auto geti = [&](const wchar_t* k, int def) { return (int)GetPrivateProfileIntW(L"ayarlar", k, def, p.c_str()); };
     auto getf = [&](const wchar_t* k, float def) {
@@ -282,6 +289,7 @@ static void saveSettings() {
     put(L"doku_filtre", std::to_wstring(g_q.aniso));
     put(L"golgeleme", std::to_wstring(g_q.ao));
     put(L"cozunurluk", std::to_wstring(g_q.scale));
+    keysSave(p);
 }
 
 static void applyTitleBarTheme() {
@@ -734,7 +742,7 @@ static void captureThumb(Doc& d) {
 
 // ---------------------------------------------------------------- Arayüz parçaları
 enum { IC_HOME = 0xE80F, IC_GEAR = 0xE713, IC_OPEN = 0xE8E5, IC_CLOSE = 0xE8BB, IC_ADD = 0xE710, IC_SYNC = 0xE895,
-       IC_KEYS = 0xE765, IC_FOLDER = 0xE8B7, IC_DOWNLOAD = 0xE896, IC_PICTURE = 0xE8B9, IC_ERROR = 0xE783, IC_MINUS = 0xE738 };
+       IC_KEYS = 0xE765, IC_FOLDER = 0xE8B7, IC_DOWNLOAD = 0xE896, IC_PICTURE = 0xE8B9, IC_ERROR = 0xE783, IC_MINUS = 0xE738, IC_UNDO = 0xE7A7 };
 static std::wstring icon(int c) { return std::wstring(1, (wchar_t)c); }
 
 static void setClip(int x, int y, int w, int h) { g_clip = {x, y, x + w, y + h}; uiClip(x, y, w, h); }
@@ -1024,6 +1032,9 @@ static int optIndex(const std::vector<int>& v, int x) {
 }
 static const std::vector<int> MSAA_OPTS = {0, 2, 4, 8}, ANISO_OPTS = {1, 4, 8, 16}, SCALE_OPTS = {50, 75, 100, 150};
 
+static bool resetArmed() { return GetTickCount64() < g_resetArmed; }
+static std::wstring resetLabel() { return resetArmed() ? L"Emin misin? Tekrar tıkla" : L"Varsayılana sıfırla"; }
+
 static void drawSettings(int x, int& y, int w) {
     Rows r{x, y, w, px(62), 0};
     int right = x + w - px(18);
@@ -1058,6 +1069,12 @@ static void drawSettings(int x, int& y, int w) {
     swprintf(b, 64, L"%.0f blok/sn", g_fpsSpeed);
     stepper(B_SPEED_MINUS, B_SPEED_PLUS, right, r.row(L"Hareket hızı", L"FPS modunda tekerlekle de değişir"), b);
 
+    r.begin(L"Kısayollar", 1);
+    int kcy = r.row(L"Klavye kısayolları", keysAllDefault() ? L"Varsayılan tuşlar kullanılıyor" : L"Bazı tuşlar değiştirildi");
+    int kw = buttonW(L"Tuşları değiştir"), rw = buttonW(resetLabel());
+    button(B_SET_KEYS, right - kw, kcy - px(16), kw, px(32), L"Tuşları değiştir");
+    button(B_KEYS_RESET, right - kw - px(8) - rw, kcy - px(16), rw, px(32), resetLabel());
+
     r.begin(L"Program", 3);
     toggle(B_ASSOC, right, r.row(L"Şematik dosyalarını bununla aç", L"Çift tıklanan şematikler yeni sekmede açılır"), g_assoc);
     toggle(B_SET_AUTOUPD, right, r.row(L"Açılışta güncelleme denetle", L"GitHub'daki son sürüme bakar"), g_autoUpdate);
@@ -1069,28 +1086,40 @@ static void drawSettings(int x, int& y, int w) {
 }
 
 static void drawKeysPage(int x, int& y, int w) {
-    struct K { const wchar_t *k, *d; };
-    static const std::vector<std::pair<const wchar_t*, std::vector<K>>> GROUPS = {
-        {L"Sekmeler", {{L"Ctrl+O", L"Şematik aç"}, {L"Ctrl+Tab", L"Sonraki sekme"}, {L"Ctrl+Shift+Tab", L"Önceki sekme"},
-                       {L"Ctrl+F4 / orta tık", L"Sekmeyi kapat"}, {L"Esc", L"Ana Sayfa ile yapı arasında geç"}, {L"F5", L"Dosyayı yeniden yükle"}}},
-        {L"Kamera", {{L"Sol tık sürükle", L"Döndür"}, {L"Sağ tık sürükle", L"Kaydır"}, {L"Tekerlek", L"Yakınlaş"}, {L"W A S D", L"Hareket"},
-                     {L"Space / Shift", L"Yukarı / aşağı"}, {L"Ctrl", L"Hızlı hareket"}, {L"F", L"Yapıyı ekrana sığdır"}, {L"V", L"FPS modu"}}},
-        {L"Katmanlar", {{L"PgUp / PgDn", L"Bir katman yukarı / aşağı"}, {L"Ctrl+PgUp / PgDn", L"On katman"}, {L"L", L"Sadece tek katman"},
-                        {L"Home", L"Tüm katmanlar"}, {L"End", L"En alt katman"}}},
-        {L"Görünüm", {{L"M", L"Malzeme listesi"}, {L"T", L"Dokuları aç / kapat"}, {L"Ctrl+J", L"Doku .jar dosyası seç"}, {L"G", L"Izgara"},
-                      {L"B", L"Temayı değiştir"}, {L"H", L"İpuçlarını gizle"}, {L"F2", L"Ekran görüntüsü"}, {L"F11", L"Tam ekran"}}}};
-    int cols = w > px(700) ? 2 : 1, gap = px(16), cw = (w - gap * (cols - 1)) / cols, rh = px(34);
+    struct Group { const wchar_t* title; int first, last; std::vector<std::pair<const wchar_t*, const wchar_t*>> fixed; };
+    static const std::vector<Group> GROUPS = {
+        {L"Sekmeler", AC_OPEN, AC_RELOAD, {{L"Ana Sayfa ile yapı arasında geç", L"Esc"}, {L"Sekmeyi kapat", L"Orta tık"}}},
+        {L"Kamera", AC_FORWARD, AC_FPS, {{L"Döndür", L"Sol tık sürükle"}, {L"Kaydır", L"Sağ tık sürükle"}, {L"Yakınlaş", L"Tekerlek"}}},
+        {L"Katmanlar", AC_LAYER_UP, AC_LAYER_BOTTOM, {}},
+        {L"Görünüm", AC_MATERIALS, AC_FULLSCREEN, {}}};
+    int cols = w > px(700) ? 2 : 1, gap = px(16), cw = (w - gap * (cols - 1)) / cols, rh = px(38);
     int colY[2] = {y, y};
     for (auto& g : GROUPS) {
         int c = cols == 2 && colY[1] < colY[0] ? 1 : 0;
-        int cx = x + c * (cw + gap), cy = colY[c], h = px(50) + (int)g.second.size() * rh + px(8);
+        int cx = x + c * (cw + gap), cy = colY[c], h = px(50) + (g.last - g.first + 1 + (int)g.fixed.size()) * rh + px(10);
         cardBox(cx, cy, cw, h);
-        drawText(cx + px(18), cy + px(14), g.first, T->text, F_H2);
-        int ry = cy + px(50);
-        for (auto& k : g.second) {
-            drawText(cx + px(18), ry + (rh - fontHeight(F_BODY)) / 2, k.d, T->dim);
-            int kw = textWidth(k.k, F_SMALL) + px(12);
-            keyChip(cx + cw - px(18) - kw, ry + (rh - fontHeight(F_SMALL) - px(4)) / 2, k.k);
+        drawText(cx + px(18), cy + px(14), g.title, T->text, F_H2);
+        int ry = cy + px(50), right = cx + cw - px(14);
+        for (int a = g.first; a <= g.last; a++, ry += rh) {
+            bool cap = g_capture == a, none = !g_bind[a];
+            std::wstring k = cap ? L"Tuşa bas…" : none ? L"Atanmadı" : keyName(g_bind[a]);
+            int kw = std::max(px(92), textWidth(k, F_BOLD) + px(24)), kh = px(28), kx = right - kw, ky = ry + (rh - kh) / 2;
+            float hv = hoverAnim(B_KEY0 + a, hot(kx, ky, kw, kh));
+            fillRound(kx, ky, kw, kh, px(6), cap ? T->accent : mix(T->bg, T->hover, hv));
+            strokeRound(kx, ky, kw, kh, px(6), cap ? T->accent : none ? T->warn : mix(T->border, T->faint, hv));
+            drawTextC(kx, ky, kw, kh, k, cap ? T->onAccent : none ? T->warn : T->text, F_BOLD);
+            addHit(kx, ky, kw, kh, B_KEY0 + a);
+            int lw = kx - cx - px(28);
+            if (g_bind[a] != ACTIONS[a].def && !cap) {  // bu tuşu varsayılana döndür
+                iconButton(B_KEYR0 + a, kx - px(32), ky, kh, IC_UNDO, F_ICON_S);
+                lw -= px(32);
+            }
+            drawText(cx + px(18), ry + (rh - fontHeight(F_BODY)) / 2, ellipsize(ACTIONS[a].label, lw), cap ? T->text : T->dim);
+        }
+        for (auto& f : g.fixed) {  // değiştirilemeyenler
+            drawText(cx + px(18), ry + (rh - fontHeight(F_BODY)) / 2, f.first, T->dim);
+            int kw = textWidth(f.second, F_SMALL) + px(12);
+            keyChip(right - kw, ry + (rh - fontHeight(F_SMALL) - px(4)) / 2, f.second);
             ry += rh;
         }
         colY[c] += h + gap;
@@ -1145,6 +1174,12 @@ static void drawHome() {
         y += px(50);
         drawRecent(x, y, w);
     } else {
+        if (g_page == PAGE_KEYS) {
+            int bw = buttonW(resetLabel());
+            button(B_KEYS_RESET, x + w - bw, y + px(2), bw, px(36), resetLabel());
+            drawText(x, y + px(44), ellipsize(g_capture >= 0 ? L"Yeni tuşa bas.  Esc: vazgeç   Backspace: tuşu kaldır" : L"Değiştirmek için bir tuşa tıkla, sonra yeni tuşa bas.", w), T->dim);
+            y += px(26);
+        }
         y += px(58);
         if (g_page == PAGE_SETTINGS) drawSettings(x, y, w);
         else drawKeysPage(x, y, w);
@@ -1160,9 +1195,20 @@ static void drawHome() {
 // ---------------------------------------------------------------- Görüntüleyici paneli
 static int materialsW() { return std::min(g_w / 2, px(380)); }
 
-struct Hint { const wchar_t* k; std::wstring t; };
+struct Hint { std::wstring k, t; };
+// Birkaç işlemin tuşlarını yan yana yazar; atanmamış olanlar atlanır
+static std::wstring keysText(std::initializer_list<int> acts, const wchar_t* sep) {
+    std::wstring s;
+    for (int a : acts) if (g_bind[a]) s += (s.empty() ? L"" : sep) + keyName(g_bind[a]);
+    return s;
+}
+static std::wstring moveKeys() {
+    std::wstring s = keysText({AC_FORWARD, AC_LEFT, AC_BACK, AC_RIGHT}, L" ");
+    return s.size() <= 7 ? s : keysText({AC_FORWARD, AC_LEFT, AC_BACK, AC_RIGHT}, L" / ");  // "W A S D", uzun adlarda ayraçlı
+}
 static int hintW(const Hint& h) { return textWidth(h.k, F_SMALL) + px(34) + textWidth(h.t, F_SMALL); }
-static void hintBar(const std::vector<Hint>& hs, int maxW, bool center) {
+static void hintBar(std::vector<Hint> hs, int maxW, bool center) {
+    hs.erase(std::remove_if(hs.begin(), hs.end(), [](const Hint& h) { return h.k.empty(); }), hs.end());
     int w = px(14);
     size_t n = 0;
     while (n < hs.size() && w + hintW(hs[n]) <= maxW) w += hintW(hs[n++]);
@@ -1206,7 +1252,8 @@ static void drawViewer(Doc& d) {
         fillRect(cx - 1, cy - px(8), 2, px(16), 0xFFFFFF, 0.8f);
         wchar_t b[64];
         swprintf(b, 64, L"hız (%.0f blok/sn)", g_fpsSpeed);
-        if (g_showHelp) hintBar({{L"W A S D", L"yürü"}, {L"Space / Shift", L"yukarı / aşağı"}, {L"Ctrl", L"hızlı"}, {L"Tekerlek", b}, {L"V", L"çık"}}, g_w, true);
+        if (g_showHelp) hintBar({{moveKeys(), L"yürü"}, {keysText({AC_UP, AC_DOWN}, L" / "), L"yukarı / aşağı"}, {keyName(g_bind[AC_FAST]), L"hızlı"},
+                                  {L"Tekerlek", b}, {g_bind[AC_FPS] ? keyName(g_bind[AC_FPS]) : L"Esc", L"çık"}}, g_w, true);
         return;
     }
 
@@ -1244,8 +1291,9 @@ static void drawViewer(Doc& d) {
     }
 
     if (g_showHelp)
-        hintBar({{L"Sol tık", L"döndür"}, {L"Sağ tık", L"kaydır"}, {L"W A S D", L"hareket"}, {L"V", L"FPS modu"}, {L"PgUp / PgDn", L"katman"},
-                 {L"L", L"tek katman"}, {L"M", L"malzemeler"}, {L"F", L"sığdır"}, {L"H", L"gizle"}},
+        hintBar({{L"Sol tık", L"döndür"}, {L"Sağ tık", L"kaydır"}, {moveKeys(), L"hareket"}, {keyName(g_bind[AC_FPS]), L"FPS modu"},
+                 {keysText({AC_LAYER_UP, AC_LAYER_DOWN}, L" / "), L"katman"}, {keyName(g_bind[AC_SINGLE]), L"tek katman"},
+                 {keyName(g_bind[AC_MATERIALS]), L"malzemeler"}, {keyName(g_bind[AC_FIT]), L"sığdır"}, {keyName(g_bind[AC_HINTS]), L"gizle"}},
                 g_w - 2 * pad - (g_showMaterials ? materialsW() + pad : 0), false);
 
     if (g_showMaterials) {
@@ -1331,6 +1379,7 @@ static void updateTitle() {
 
 static void activate(int idx) {
     exitFps();
+    g_capture = AC_NONE;
     g_dragL = g_dragR = false;
     idx = std::max(-1, std::min((int)g_docs.size() - 1, idx));
     if (idx != g_active) cancelMeshQueue();  // artık görünmeyen sekmenin parçaları bekleyebilir
@@ -1675,8 +1724,31 @@ static void showHome(int page) {
     activate(-1);
 }
 
+// Tuşu ata, kaydet ve başka işlemden alındıysa söyle
+static void assignKey(int action, int code) {
+    int prev = keysAssign(action, code);
+    saveSettings();
+    if (prev >= 0) toast(keyName(code) + L" artık \"" + ACTIONS[action].label + L"\" için. \"" + ACTIONS[prev].label + L"\" tuşsuz kaldı.", true);
+    g_dirty = true;
+}
+static void resetKeys() {
+    if (keysAllDefault()) { toast(L"Tuşlar zaten varsayılan"); return; }
+    if (!resetArmed()) {  // yanlışlıkla tıklamaya karşı ikinci tıklama iste
+        g_resetArmed = GetTickCount64() + 4000;
+        SetTimer(g_hwnd, 4, 4100, nullptr);
+        return;
+    }
+    g_resetArmed = 0;
+    keysReset();
+    saveSettings();
+    toast(L"Tüm tuşlar varsayılana döndü");
+}
+
 static void onButton(int id) {
     g_dirty = true;
+    int wasCapturing = g_capture;
+    g_capture = AC_NONE;
+    if (id != B_KEYS_RESET) g_resetArmed = 0;
     Quality q = g_q;
     switch (id) {
     case B_NONE: return;
@@ -1699,6 +1771,8 @@ static void onButton(int id) {
     case B_SPEED_MINUS: g_fpsSpeed = std::max(1.f, roundf(g_fpsSpeed) - (g_fpsSpeed > 20 ? 5.f : 1.f)); break;
     case B_SPEED_PLUS: g_fpsSpeed = std::min(200.f, roundf(g_fpsSpeed) + (g_fpsSpeed >= 20 ? 5.f : 1.f)); break;
     case B_SET_JAR: chooseJar(); return;
+    case B_SET_KEYS: showHome(PAGE_KEYS); return;
+    case B_KEYS_RESET: resetKeys(); return;
     case B_ASSOC: setAssoc(!g_assoc); return;
     case B_CLOSE_CURRENT: closeTab(g_active); return;
     case B_RETRY: if (Doc* d = activeDoc()) { d->state = Doc::WAITING; queueLoad(*d); } return;
@@ -1706,6 +1780,8 @@ static void onButton(int id) {
     default:
         if (id >= B_TABX0 && id < B_TABX0 + (int)g_docs.size()) closeTab(id - B_TABX0);
         else if (id >= B_TAB0 && id < B_TAB0 + (int)g_docs.size()) activate(id - B_TAB0);
+        else if (id >= B_KEY0 && id < B_KEY0 + AC_COUNT) { if (wasCapturing != id - B_KEY0) g_capture = id - B_KEY0; }
+        else if (id >= B_KEYR0 && id < B_KEYR0 + AC_COUNT) assignKey(id - B_KEYR0, ACTIONS[id - B_KEYR0].def);
         else if (id >= B_RECENTX0 && id < B_RECENTX0 + (int)g_recent.size()) removeRecent((size_t)(id - B_RECENTX0));
         else if (id >= B_RECENT0 && id < B_RECENT0 + (int)g_recent.size()) {
             Recent& r = g_recent[(size_t)(id - B_RECENT0)];
@@ -1731,59 +1807,101 @@ static const Hit* hitAt(int x, int y) {
     return nullptr;
 }
 
-static void onKey(WPARAM k) {
-    bool ctrl = GetKeyState(VK_CONTROL) & 0x8000, shift = GetKeyState(VK_SHIFT) & 0x8000;
+// Kısayol sayfasında yeni tuş beklenirken
+static bool captureKey(int vk, int mods) {
+    if ((mods & KM_ALT) && (vk == VK_F4 || vk == VK_SPACE)) return false;  // pencere kısayolları çalışmaya devam etsin
+    int a = g_capture;
+    bool held = ACTIONS[a].held;
     g_dirty = true;
-    // Her yerde geçerli
-    if (k == VK_ESCAPE) {
+    if (vk == VK_ESCAPE) { g_capture = AC_NONE; return true; }
+    if (!held && (vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU)) return true;  // asıl tuşu bekle
+    g_swallow = (WPARAM)vk;
+    if (vk == VK_BACK && !mods) { g_capture = AC_NONE; assignKey(a, 0); return true; }
+    int code = held ? vk : vk | mods;
+    if (!keyAllowed(a, code)) { toast(L"Bu tuş kullanılamaz, başka bir tuş dene", true); return true; }
+    g_capture = AC_NONE;
+    assignKey(a, code);
+    return true;
+}
+
+static void changeLayer(Doc& d, int by) {
+    d.sliceMax += by;
+    applySlice(d);
+}
+
+// Tuş kullanıldıysa true
+static bool onKey(int k, bool repeat) {
+    int mods = keysMods();
+    if (repeat && g_swallow == (WPARAM)k) return true;
+    g_swallow = 0;
+    if (g_capture >= 0) return repeat || captureKey(k, mods);
+    bool alt = mods & KM_ALT;
+    if (k == VK_ESCAPE && !alt) {
+        g_dirty = true;
         if (g_fps) exitFps();
         else if (g_active >= 0) showHome(PAGE_HOME);
         else if (g_page != PAGE_HOME) showHome(PAGE_HOME);
         else for (int i = 0; i < (int)g_docs.size(); i++) if (g_docs[(size_t)i]->id == g_lastDocId) { activate(i); break; }
-        return;
+        return true;
     }
-    if (k == VK_TAB && ctrl) {
-        int n = (int)g_docs.size() + 1;
-        activate((g_active + 1 + (shift ? n - 1 : 1)) % n - 1);
-        return;
+    int a = keysFind(k, mods);
+    bool layerKey = a >= AC_LAYER_UP && a <= AC_LAYER_DOWN10;
+    if (a >= 0 && repeat && !layerKey && a != AC_TAB_NEXT && a != AC_TAB_PREV) return true;  // basılı tutunca tekrarlanmasın
+    g_dirty = true;
+    // Her yerde geçerli
+    int n = (int)g_docs.size() + 1;
+    switch (a) {
+    case AC_TAB_NEXT: activate((g_active + 2) % n - 1); return true;
+    case AC_TAB_PREV: activate((g_active + n) % n - 1); return true;
+    case AC_TAB_CLOSE: closeTab(g_active); return true;
+    case AC_FULLSCREEN: toggleFullscreen(); return true;
+    case AC_SHOT: saveScreenshot(); return true;
+    case AC_OPEN: exitFps(); openDialog(); return true;
+    case AC_JAR: exitFps(); chooseJar(); return true;
+    case AC_THEME: setTheme((g_theme + 1) % 3); return true;
     }
-    if (k == VK_F4 && ctrl) { closeTab(g_active); return; }
-    if (k == VK_F11) { toggleFullscreen(); return; }
-    if (k == VK_F2) { saveScreenshot(); return; }
-    if (ctrl && k == 'O') { exitFps(); openDialog(); return; }
-    if (ctrl && k == 'J') { exitFps(); chooseJar(); return; }
-    if (k == 'B') { setTheme((g_theme + 1) % 3); return; }
 
     Doc* d = activeDoc();
     if (!d) {
+        if (alt) return false;
         if (k == VK_NEXT || k == VK_DOWN) g_scroll += px(k == VK_NEXT ? 400 : 60);
         if (k == VK_PRIOR || k == VK_UP) g_scroll -= px(k == VK_PRIOR ? 400 : 60);
-        return;
+        return true;
     }
-    if (k == VK_F5 && d->state != Doc::WAITING) {
+    if (a == AC_RELOAD && d->state != Doc::WAITING) {
         if (d->state == Doc::FAILED) d->state = Doc::WAITING;
         queueLoad(*d);
-        return;
+        return true;
     }
-    if (d->state != Doc::READY) return;
+    if (d->state != Doc::READY) return a >= 0;
     int top = d->data->model.sy - 1;
-    switch (k) {
-    case 'V': if (g_fps) exitFps(); else enterFps(); break;
-    case 'T': toggleTextures(); break;
-    case 'F': if (!g_fps) fitCamera(*d); break;
-    case 'G': g_showGrid = !g_showGrid; saveSettings(); sceneChanged(); break;
-    case 'H': g_showHelp = !g_showHelp; saveSettings(); break;
-    case 'M': g_showMaterials = !g_showMaterials; break;
-    case 'L':
+    switch (a) {
+    case AC_FPS: if (g_fps) exitFps(); else enterFps(); break;
+    case AC_TEXTURES: toggleTextures(); break;
+    case AC_FIT: if (!g_fps) fitCamera(*d); break;
+    case AC_GRID: g_showGrid = !g_showGrid; saveSettings(); sceneChanged(); break;
+    case AC_HINTS: g_showHelp = !g_showHelp; saveSettings(); break;
+    case AC_MATERIALS: g_showMaterials = !g_showMaterials; break;
+    case AC_SINGLE:
         d->single = !d->single;
         if (d->single && d->sliceMax >= top) d->sliceMax = d->data->model.sy / 2;
         applySlice(*d);
         break;
-    case VK_PRIOR: case VK_UP: d->sliceMax += ctrl ? 10 : 1; applySlice(*d); break;
-    case VK_NEXT: case VK_DOWN: d->sliceMax -= ctrl ? 10 : 1; applySlice(*d); break;
-    case VK_HOME: d->single = false; d->sliceMax = top; applySlice(*d); break;
-    case VK_END: d->sliceMax = 0; applySlice(*d); break;
+    case AC_LAYER_UP: changeLayer(*d, 1); break;
+    case AC_LAYER_DOWN: changeLayer(*d, -1); break;
+    case AC_LAYER_UP10: changeLayer(*d, 10); break;
+    case AC_LAYER_DOWN10: changeLayer(*d, -10); break;
+    case AC_LAYER_ALL: d->single = false; d->sliceMax = top; applySlice(*d); break;
+    case AC_LAYER_BOTTOM: d->sliceMax = 0; applySlice(*d); break;
+    case AC_NONE: {  // ok tuşları başka işe atanmadıysa katman değiştirir
+        bool used = alt || (k != VK_UP && k != VK_DOWN);
+        for (int b : g_bind) used |= b == k;
+        if (used) return !alt;
+        changeLayer(*d, (k == VK_UP ? 1 : -1) * (mods & KM_CTRL ? 10 : 1));
+        break;
     }
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------- Pencere
@@ -1835,7 +1953,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) exitFps(); break;
-    case WM_KILLFOCUS: exitFps(); break;
+    case WM_KILLFOCUS: exitFps(); if (g_capture >= 0) { g_capture = AC_NONE; g_dirty = true; } break;
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) {
             const Hit* h = hitAt(g_mouseX, g_mouseY);
@@ -1886,6 +2004,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        g_capture = AC_NONE;
+        g_dirty = true;
         if (!readyDoc() || g_mouseY < tabBarH()) return 0;
         SetCapture(hwnd);
         if (msg == WM_LBUTTONDOWN && !(GetKeyState(VK_SHIFT) & 0x8000)) g_dragL = true;
@@ -1939,7 +2059,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else { d->cam.dist = std::max(1.f, std::min(20000.f, d->cam.dist * powf(0.87f, t))); sceneChanged(); }
         return 0;
     }
-    case WM_KEYDOWN: onKey(wp); return 0;
+    case WM_KEYDOWN: onKey((int)wp, lp & 0x40000000); return 0;
+    case WM_SYSKEYDOWN:  // Alt'lı tuşlar ve F10
+        if (onKey((int)wp, lp & 0x40000000)) return 0;
+        break;
+    case WM_SYSCHAR: if (wp != ' ') return 0; break;  // atanmış Alt+harf için uyarı sesi çıkmasın
     case WM_DESTROY:
         exitFps();
         saveSettings();
@@ -2006,7 +2130,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     SetProcessDPIAware();
     std::vector<std::wstring> files;
     std::wstring shotPath, statsPath, jarReq;
-    int layerReq = -1, pageReq = -1, quality = -1, theme = -1, tabReq = -1, reqW = 0, reqH = 0;
+    int layerReq = -1, pageReq = -1, quality = -1, theme = -1, tabReq = -1, captureReq = -1, reqW = 0, reqH = 0;
     float cam[3] = {0, 0, 0}, scrollReq = 0;
     bool camReq = false, noTex = false, autoDownload = false, forceFps = false, updated = false, noUpdateCheck = false, noGrid = false;
     int argc = 0;
@@ -2033,6 +2157,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
             else if (a == L"--settings") pageReq = PAGE_SETTINGS;
             else if (a == L"--keys") pageReq = PAGE_KEYS;
             else if (a == L"--fps") forceFps = true;
+            else if (a == L"--capture") captureReq = _wtoi(next());
             else if (a == L"--updated") updated = true;
             else if (a == L"--no-update-check") noUpdateCheck = true;
             else if (a == L"--update-now") g_updateNow = true;
@@ -2122,6 +2247,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
             settle();
         }
         if (pageReq >= 0) showHome(pageReq);
+        if (captureReq >= 0 && captureReq < AC_COUNT) g_capture = captureReq;
         g_dt = 10;  // geçiş animasyonlarını atla
         present(false);
         g_scroll = scrollReq;
@@ -2164,12 +2290,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
                 sceneChanged();
             }
             auto down = [](int k) { return (GetAsyncKeyState(k) & 0x8000) != 0; };
-            float f = (float)down('W') - (float)down('S'), r = (float)down('D') - (float)down('A');
-            float u = (float)down(VK_SPACE) - (float)down(VK_SHIFT);
+            float f = (float)keyHeld(AC_FORWARD) - (float)keyHeld(AC_BACK), r = (float)keyHeld(AC_RIGHT) - (float)keyHeld(AC_LEFT);
+            float u = (float)keyHeld(AC_UP) - (float)keyHeld(AC_DOWN);
             if (down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN)) f = r = u = 0;
             moving = (f != 0 || r != 0 || u != 0) && !g_dragL && !g_dragR;
             if (moving) {
-                float speed = (g_fps ? g_fpsSpeed : std::max(8.f, c.dist * 0.9f)) * g_dt * (down(VK_CONTROL) ? 3.f : 1.f);
+                float speed = (g_fps ? g_fpsSpeed : std::max(8.f, c.dist * 0.9f)) * g_dt * (keyHeld(AC_FAST) ? 3.f : 1.f);
                 float len = std::max(1.f, sqrtf(f * f + r * r));
                 float sy = sinf(c.yaw), cy = cosf(c.yaw);
                 float dx = (-sy * f + cy * r) / len * speed, dz = (-cy * f - sy * r) / len * speed, dy = u * speed;

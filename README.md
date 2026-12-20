@@ -27,6 +27,8 @@ Program açılışta GitHub'daki son sürümü denetler (Ayarlar'dan kapatılabi
 *Ayarlar → Kalite* altında Düşük / Orta / Yüksek / Ultra hazır ayarları var. Kenar yumuşatma, doku netliği, çözünürlük ve köşe gölgeleri ayrı ayrı da seçilebilir. Zayıf bilgisayarda *Düşük* en hızlısıdır.
 
 ## Kontroller
+Aşağıdakiler varsayılan tuşlardır. *Kısayollar* sayfasında (veya *Ayarlar → Tuşları değiştir*) bir tuşa tıklayıp yeni tuşa basarak hepsini değiştirebilirsin; Ctrl, Shift ve Alt'lı birleşimler de olur. Aynı tuş başka bir işlemdeyse ondan alınır. *Varsayılana sıfırla* hepsini geri getirir, satırdaki ok sadece o tuşu. Esc ve fare kontrolleri sabittir.
+
 | Tuş | İşlev |
 |---|---|
 | Sol tık sürükle | Döndür |
